@@ -104,6 +104,7 @@ static bool load_space_info_for_display(ISSSpaceInfo *info, bool useCursorDispla
 static bool iss_perform_switch_gesture(ISSDirection direction, double velocity);
 static bool iss_switch_with_info(const ISSSpaceInfo *info, ISSDirection direction);
 static bool iss_should_block_switch(const ISSSpaceInfo *info, ISSDirection direction);
+static bool iss_switch_to_index_with_info(const ISSSpaceInfo *info, unsigned int targetIndex);
 
 // Perform a swipe-override switch: get space info, compute target, switch,
 // and notify the handler with the target index.
@@ -231,6 +232,7 @@ static bool extract_space_info_from_display(CFDictionaryRef displayDict,
     }
 
     memset(outInfo->displayID, 0, sizeof(outInfo->displayID));
+    memset(outInfo->spaceIds, 0, sizeof(outInfo->spaceIds));
     CFStringRef identifier = (CFStringRef)CFDictionaryGetValue(displayDict, CFSTR("Display Identifier"));
     if (identifier && CFGetTypeID(identifier) == CFStringGetTypeID()) {
         CFStringGetCString(identifier, outInfo->displayID, sizeof(outInfo->displayID), kCFStringEncodingUTF8);
@@ -280,6 +282,9 @@ static bool extract_space_info_from_display(CFDictionaryRef displayDict,
             if (!foundActive && hasTargetActiveSpace && candidate == targetActiveSpace) {
                 activeIndex = totalSpaces;
                 foundActive = true;
+            }
+            if (totalSpaces < ISS_MAX_SPACES) {
+                outInfo->spaceIds[totalSpaces] = candidate;
             }
             totalSpaces++;
         }
@@ -632,21 +637,18 @@ bool iss_switch(ISSDirection direction) {
     return iss_perform_switch_gesture(direction, gestureSpeed);
 }
 
-bool iss_switch_to_index(unsigned int targetIndex) {
-    ISSSpaceInfo info;
-    if (!iss_get_space_info(&info)) {
-        return false;
-    }
+// Switch to targetIndex using an already-loaded snapshot, so callers can use
+// one consistent view of the display for both lookup and switch.
+static bool iss_switch_to_index_with_info(const ISSSpaceInfo *info, unsigned int targetIndex) {
+    assert(info->spaceCount > 0);
 
-    assert(info.spaceCount > 0);
-
-    bool outOfBounds = targetIndex >= info.spaceCount;
+    bool outOfBounds = targetIndex >= info->spaceCount;
     if (outOfBounds) {
-        targetIndex = info.spaceCount - 1;
+        targetIndex = info->spaceCount - 1;
     }
 
     unsigned int predicted;
-    unsigned int currentIndex = get_prediction(info.displayID, &predicted) ? predicted : info.currentIndex;
+    unsigned int currentIndex = get_prediction(info->displayID, &predicted) ? predicted : info->currentIndex;
 
     if (currentIndex == targetIndex) {
         return !outOfBounds;
@@ -664,9 +666,18 @@ bool iss_switch_to_index(unsigned int targetIndex) {
         }
     }
 
-    set_prediction(info.displayID, targetIndex);
+    set_prediction(info->displayID, targetIndex);
     if (switchCallback) { switchCallback(targetIndex); }
     return !outOfBounds;
+}
+
+bool iss_switch_to_index(unsigned int targetIndex) {
+    ISSSpaceInfo info;
+    if (!iss_get_space_info(&info)) {
+        return false;
+    }
+
+    return iss_switch_to_index_with_info(&info, targetIndex);
 }
 
 void iss_set_swipe_override(bool enabled) {

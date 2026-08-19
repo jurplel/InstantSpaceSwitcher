@@ -2,7 +2,12 @@
 #define _ISS_H
 
 #include <stdbool.h>
+#include <sys/types.h>
 #include <CoreFoundation/CoreFoundation.h>
+
+/** Maximum number of per-display space ids retained in ISSSpaceInfo. The true
+ * space count is not capped; only the id array is. */
+#define ISS_MAX_SPACES 64
 
 /** @brief Initialize resources
  * @return true on success, false on failure
@@ -25,6 +30,9 @@ typedef struct {
     unsigned int currentIndex; /**< Zero-based index of the active space */
     unsigned int spaceCount;   /**< Total number of user-visible spaces */
     char displayID[128];       /**< UUID string of the display */
+    /** CGS space id (id64) for each index, in switching order. Entries beyond
+     * ISS_MAX_SPACES are not recorded; spaceCount stays the true count. */
+    uint64_t spaceIds[ISS_MAX_SPACES];
 } ISSSpaceInfo;
 
 /**
