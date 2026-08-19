@@ -9,6 +9,11 @@ https://github.com/user-attachments/assets/037422c9-3fb7-41cd-8da7-58d28c4c8eff
 - Does not require disabling SIP
 - Uses native macOS spaces
 - Free
+- Optional: follow apps across Spaces instantly (Cmd-Tab, Dock clicks) --
+  enable "Follow apps across Spaces" in settings. While on, ISS turns off the
+  Dock's own animated Space switching (`workspaces-auto-swoosh`) and restores
+  it when disabled. Works best with "Automatically rearrange Spaces based on
+  most recent use" turned off in Mission Control settings.
 
 A simple CLI is provided (`InstantSpaceSwitcher.app/Contents/MacOS/ISSCli --help`)
 
