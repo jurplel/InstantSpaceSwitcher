@@ -14,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private var spaceChangeObserver: Any?
   private var appActivationObserver: Any?
   private var followAppActivation = false
+  private let focusObserver = FocusedWindowObserver()
 
   func applicationWillFinishLaunching(_ notification: Notification) {
     NSAppleEventManager.shared().setEventHandler(
@@ -50,8 +51,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     followAppActivation = UserDefaults.standard.bool(forKey: "followAppActivation")
+    focusObserver.onFocusedWindow = { [weak self] element in
+      self?.followFocusedWindow(element)
+    }
     if followAppActivation {
       DockAutoSwoosh.reassertDisabledIfNeeded()
+      if let frontmost = NSWorkspace.shared.frontmostApplication {
+        focusObserver.retarget(pid: frontmost.processIdentifier)
+      }
     }
 
     iss_set_switch_callback { newSpaceIndex in
@@ -247,8 +254,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     followAppActivation = enabled
     if enabled {
       DockAutoSwoosh.disableRememberingPrior()
+      if let frontmost = NSWorkspace.shared.frontmostApplication {
+        focusObserver.retarget(pid: frontmost.processIdentifier)
+      }
     } else {
       DockAutoSwoosh.restorePrior()
+      focusObserver.teardown()
     }
   }
 
@@ -377,10 +388,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       // space -- following their parked windows would yank the user away.
       let activatedApp = notification.userInfo?[NSWorkspace.applicationUserInfoKey]
         as? NSRunningApplication
+      let observedPid = activatedApp?.processIdentifier
       let activatedPid = activatedApp?.activationPolicy == .regular
         ? activatedApp?.processIdentifier : nil
       Task { @MainActor [weak self] in
         guard let self else { return }
+        // The focus observer tracks every active app, accessory ones
+        // included: their window-level events (a status-item app ordering
+        // its main window front) are exactly what activation cannot see.
+        if self.followAppActivation, let observedPid {
+          self.focusObserver.retarget(pid: observedPid)
+        }
         self.followAppActivationIfNeeded(activatedPid)
         self.menuBarController.scheduleRefresh(after: 0.1)
       }
@@ -399,6 +417,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     if iss_switch_to_app(pid) {
       // Keep currentSpaceIndex/lastSpaceIndex coherent for the last-space
       // hotkey, mirroring the other switch paths.
+      refreshSpaceInfo()
+    }
+  }
+
+  /// Follows a newly focused window to its space -- the window-level signal
+  /// that covers what app activation cannot: an already-active app ordering
+  /// a window front, and focus moving between one app's windows that live on
+  /// different spaces.
+  private func followFocusedWindow(_ element: AXUIElement) {
+    guard followAppActivation else { return }
+    // Never jump while Mission Control or App Expose is open: window focus
+    // churns there (e.g. while dragging windows between spaces).
+    if iss_is_mission_control_active() || iss_is_expose_active() { return }
+    var windowId: UInt32 = 0
+    guard iss_window_id_for_ax_element(UnsafeRawPointer(Unmanaged.passUnretained(element).toOpaque()), &windowId) else {
+      return
+    }
+    if iss_switch_to_window(windowId) {
       refreshSpaceInfo()
     }
   }
