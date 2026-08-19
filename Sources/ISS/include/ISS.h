@@ -90,6 +90,45 @@ bool iss_switch_to_index(unsigned int targetIndex);
 bool iss_get_space_index_for_app(pid_t pid, const ISSSpaceInfo *info, unsigned int *outIndex);
 
 /**
+ * @brief Resolves the CG window id behind an accessibility (AX) window element.
+ *
+ * Wraps the private _AXUIElementGetWindow so all private-symbol handling
+ * stays in this library, weak-linked and availability-checked.
+ *
+ * @param element An AXUIElement of role AXWindow.
+ * @param outWindowId Receives the CGWindowID.
+ * @return true on success; false if the symbol or the window id is unavailable.
+ */
+bool iss_window_id_for_ax_element(const void *element, uint32_t *outWindowId);
+
+/**
+ * @brief Resolves the space index a specific window lives on.
+ *
+ * Unlike the app-level lookup there is no visibility filtering: callers pass
+ * a window that is being focused, which is window-level truth by itself.
+ * Sticky/all-spaces windows resolve to the current index (no-op for callers).
+ *
+ * @param windowId CG window id.
+ * @param info Space snapshot to resolve against.
+ * @param outIndex Receives the zero-based index.
+ * @return true if resolved; false when the window is on no known space of
+ *         this display or the CGS API is unavailable.
+ */
+bool iss_get_space_index_for_window(uint32_t windowId, const ISSSpaceInfo *info, unsigned int *outIndex);
+
+/**
+ * @brief Instantly switches to the space a specific window lives on.
+ *
+ * The window-level companion of iss_switch_to_app, intended for following
+ * focus changes (an app ordering a window front without an activation edge,
+ * or focus moving between one app's windows on different spaces).
+ *
+ * @param windowId CG window id.
+ * @return true if already on the window's space or switches were posted.
+ */
+bool iss_switch_to_window(uint32_t windowId);
+
+/**
  * @brief Instantly switches to the space of an application's windows.
  *
  * Intended for following app activation (e.g. Cmd-Tab with the Dock's

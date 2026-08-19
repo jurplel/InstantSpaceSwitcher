@@ -53,6 +53,7 @@ extern CFStringRef CGSCopyActiveMenuBarDisplayIdentifier(CGSConnectionID connect
 extern CGSConnectionID CGSMainConnectionID(void) __attribute__((weak_import));
 extern CGSSpaceID CGSGetActiveSpace(CGSConnectionID connection) __attribute__((weak_import));
 extern CFArrayRef CGSCopySpacesForWindows(CGSConnectionID connection, int mask, CFArrayRef windowIDs) __attribute__((weak_import));
+extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *outWindowId) __attribute__((weak_import));
 
 static CFMachPortRef globalTap = NULL;
 static CFRunLoopSourceRef globalSource = NULL;
@@ -867,6 +868,106 @@ bool iss_get_space_index_for_app(pid_t pid, const ISSSpaceInfo *info, unsigned i
         return true;
     }
     return false;
+}
+
+bool iss_window_id_for_ax_element(const void *element, uint32_t *outWindowId) {
+    if (!element || !outWindowId || &_AXUIElementGetWindow == NULL) {
+        return false;
+    }
+    CGWindowID windowId = 0;
+    if (_AXUIElementGetWindow((AXUIElementRef)element, &windowId) != kAXErrorSuccess || windowId == 0) {
+        return false;
+    }
+    *outWindowId = windowId;
+    return true;
+}
+
+bool iss_get_space_index_for_window(uint32_t windowId, const ISSSpaceInfo *info, unsigned int *outIndex) {
+    if (!info || !outIndex || info->spaceCount == 0 || windowId == 0) {
+        return false;
+    }
+    if (&CGSCopySpacesForWindows == NULL || !cgs_symbols_available()) {
+        return false;
+    }
+    CGSConnectionID connection = CGSMainConnectionID();
+    if (connection == 0) {
+        return false;
+    }
+
+    unsigned int predicted;
+    unsigned int effectiveCurrent =
+        get_prediction(info->displayID, &predicted) ? predicted : info->currentIndex;
+    if (effectiveCurrent >= info->spaceCount) {
+        effectiveCurrent = info->currentIndex;
+    }
+    uint64_t currentSpaceId =
+        effectiveCurrent < ISS_MAX_SPACES ? info->spaceIds[effectiveCurrent] : 0;
+
+    CFNumberRef windowNumber = CFNumberCreate(NULL, kCFNumberSInt32Type, &windowId);
+    if (!windowNumber) {
+        return false;
+    }
+    CFArrayRef oneWindow = CFArrayCreate(NULL, (const void **)&windowNumber, 1, &kCFTypeArrayCallBacks);
+    CFRelease(windowNumber);
+    if (!oneWindow) {
+        return false;
+    }
+    CFArrayRef spaces = CGSCopySpacesForWindows(connection, kISSSpacesMaskAll, oneWindow);
+    CFRelease(oneWindow);
+    if (!spaces) {
+        return false;
+    }
+
+    bool onCurrentSpace = false;
+    bool haveCandidate = false;
+    unsigned int candidateIndex = 0;
+
+    CFIndex spaceEntryCount = CFArrayGetCount(spaces);
+    for (CFIndex j = 0; j < spaceEntryCount; j++) {
+        CFNumberRef idNumber = (CFNumberRef)CFArrayGetValueAtIndex(spaces, j);
+        int64_t rawId = 0;
+        if (!idNumber || CFGetTypeID(idNumber) != CFNumberGetTypeID()
+            || !CFNumberGetValue(idNumber, kCFNumberSInt64Type, &rawId) || rawId == 0) {
+            continue;
+        }
+        uint64_t spaceId = (uint64_t)rawId;
+        // A sticky/all-spaces window is reachable right here; the focused
+        // window being presented is proof enough -- no visibility filter.
+        if (currentSpaceId != 0 && spaceId == currentSpaceId) {
+            onCurrentSpace = true;
+            break;
+        }
+        unsigned int index;
+        if (!haveCandidate && iss_space_index_for_id(info->spaceIds, info->spaceCount, spaceId, &index)) {
+            haveCandidate = true;
+            candidateIndex = index;
+        }
+    }
+    CFRelease(spaces);
+
+    if (onCurrentSpace) {
+        *outIndex = effectiveCurrent;
+        return true;
+    }
+    if (haveCandidate) {
+        *outIndex = candidateIndex;
+        return true;
+    }
+    return false;
+}
+
+bool iss_switch_to_window(uint32_t windowId) {
+    ISSSpaceInfo info;
+    if (!iss_get_space_info(&info)) {
+        return false;
+    }
+
+    unsigned int targetIndex = 0;
+    if (!iss_get_space_index_for_window(windowId, &info, &targetIndex)) {
+        return false;
+    }
+
+    return iss_switch_to_index_with_info(&info, targetIndex);
 }
 
 bool iss_switch_to_app(pid_t pid) {
