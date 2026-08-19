@@ -370,9 +370,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       object: nil,
       queue: .main
     ) { [weak self] notification in
-      // Extract the pid before hopping actors; Notification is not Sendable.
-      let activatedPid = (notification.userInfo?[NSWorkspace.applicationUserInfoKey]
-        as? NSRunningApplication)?.processIdentifier
+      // Extract what we need before hopping actors; Notification is not Sendable.
+      // Only regular apps qualify: Cmd-Tab does not list accessory apps and
+      // they have no Dock icon, so an accessory activation is a status-item
+      // click (Mullvad, 1Password, ...) whose popover opens on the current
+      // space -- following their parked windows would yank the user away.
+      let activatedApp = notification.userInfo?[NSWorkspace.applicationUserInfoKey]
+        as? NSRunningApplication
+      let activatedPid = activatedApp?.activationPolicy == .regular
+        ? activatedApp?.processIdentifier : nil
       Task { @MainActor [weak self] in
         guard let self else { return }
         self.followAppActivationIfNeeded(activatedPid)
