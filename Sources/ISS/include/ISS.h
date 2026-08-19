@@ -72,6 +72,36 @@ bool iss_can_move(ISSSpaceInfo info, ISSDirection direction);
 bool iss_switch_to_index(unsigned int targetIndex);
 
 /**
+ * @brief Resolves the space index an application activation should land on.
+ *
+ * Scans the app's normal-level windows (front-to-back) and asks CGS which
+ * spaces contain them. If any window is already on the current space (or on
+ * an all-spaces/sticky window's space set that includes it), the current
+ * index is reported so callers can no-op. Otherwise the first window whose
+ * space maps into the snapshot wins.
+ *
+ * @param pid Process id of the activated application.
+ * @param info Space snapshot to resolve against (also used for switching, so
+ *             lookup and switch share one consistent display view).
+ * @param outIndex Receives the zero-based target index.
+ * @return true if an index was resolved; false if the app has no windows on
+ *         any known space of this display, or the CGS API is unavailable.
+ */
+bool iss_get_space_index_for_app(pid_t pid, const ISSSpaceInfo *info, unsigned int *outIndex);
+
+/**
+ * @brief Instantly switches to the space of an application's windows.
+ *
+ * Intended for following app activation (e.g. Cmd-Tab with the Dock's
+ * workspaces-auto-swoosh disabled). No-ops (returning true) when the app is
+ * already reachable on the current space.
+ *
+ * @param pid Process id of the activated application.
+ * @return true if already on a suitable space or switches were posted.
+ */
+bool iss_switch_to_app(pid_t pid);
+
+/**
  * @brief Enables or disables interception of trackpad horizontal swipe gestures.
  *
  * When enabled, native horizontal dock-swipe gestures are suppressed and

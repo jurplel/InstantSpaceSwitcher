@@ -52,6 +52,7 @@ extern CFArrayRef CGSCopyManagedDisplaySpaces(CGSConnectionID connection, CFStri
 extern CFStringRef CGSCopyActiveMenuBarDisplayIdentifier(CGSConnectionID connection) __attribute__((weak_import));
 extern CGSConnectionID CGSMainConnectionID(void) __attribute__((weak_import));
 extern CGSSpaceID CGSGetActiveSpace(CGSConnectionID connection) __attribute__((weak_import));
+extern CFArrayRef CGSCopySpacesForWindows(CGSConnectionID connection, int mask, CFArrayRef windowIDs) __attribute__((weak_import));
 
 static CFMachPortRef globalTap = NULL;
 static CFRunLoopSourceRef globalSource = NULL;
@@ -677,6 +678,198 @@ bool iss_switch_to_index(unsigned int targetIndex) {
         return false;
     }
 
+    return iss_switch_to_index_with_info(&info, targetIndex);
+}
+
+// Mask for CGSCopySpacesForWindows: current | other | user space types.
+static const int kISSSpacesMaskAll = 7;
+
+/** @brief Collects the ids of a process's normal-level windows.
+ *
+ * Pure helper (exposed non-static for tests). Preserves window-list order,
+ * which CGWindowListCopyWindowInfo reports roughly front-to-back.
+ *
+ * @param windowList A CGWindowListCopyWindowInfo-style array of dictionaries.
+ * @param pid Owner process to filter on.
+ * @return A new array of kCGWindowNumber CFNumbers, or NULL if none matched.
+ */
+CFMutableArrayRef iss_copy_layer0_window_ids_for_pid(CFArrayRef windowList, pid_t pid) {
+    if (!windowList) {
+        return NULL;
+    }
+
+    CFMutableArrayRef windowIds = NULL;
+    CFIndex count = CFArrayGetCount(windowList);
+    for (CFIndex i = 0; i < count; i++) {
+        const void *value = CFArrayGetValueAtIndex(windowList, i);
+        if (!value || CFGetTypeID(value) != CFDictionaryGetTypeID()) {
+            continue;
+        }
+        CFDictionaryRef window = (CFDictionaryRef)value;
+
+        CFNumberRef ownerPid = (CFNumberRef)CFDictionaryGetValue(window, kCGWindowOwnerPID);
+        int owner = -1;
+        if (!ownerPid || CFGetTypeID(ownerPid) != CFNumberGetTypeID()
+            || !CFNumberGetValue(ownerPid, kCFNumberIntType, &owner) || owner != (int)pid) {
+            continue;
+        }
+
+        CFNumberRef layerNumber = (CFNumberRef)CFDictionaryGetValue(window, kCGWindowLayer);
+        int layer = -1;
+        if (!layerNumber || CFGetTypeID(layerNumber) != CFNumberGetTypeID()
+            || !CFNumberGetValue(layerNumber, kCFNumberIntType, &layer) || layer != 0) {
+            continue;
+        }
+
+        CFNumberRef windowNumber = (CFNumberRef)CFDictionaryGetValue(window, kCGWindowNumber);
+        if (!windowNumber || CFGetTypeID(windowNumber) != CFNumberGetTypeID()) {
+            continue;
+        }
+
+        if (!windowIds) {
+            windowIds = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+            if (!windowIds) {
+                return NULL;
+            }
+        }
+        CFArrayAppendValue(windowIds, windowNumber);
+    }
+
+    return windowIds;
+}
+
+/** @brief Maps a CGS space id to its index within a snapshot's id table.
+ *
+ * Pure helper (exposed non-static for tests).
+ *
+ * @param spaceIds Snapshot id table (zero entries are unrecorded slots).
+ * @param spaceCount True space count; scan is bounded by ISS_MAX_SPACES.
+ * @param spaceId Space id to look up (0 never matches).
+ * @param outIndex Receives the matching index.
+ * @return true if found.
+ */
+bool iss_space_index_for_id(const uint64_t *spaceIds, unsigned int spaceCount,
+                            uint64_t spaceId, unsigned int *outIndex) {
+    if (!spaceIds || !outIndex || spaceId == 0) {
+        return false;
+    }
+    unsigned int limit = spaceCount < ISS_MAX_SPACES ? spaceCount : ISS_MAX_SPACES;
+    for (unsigned int i = 0; i < limit; i++) {
+        if (spaceIds[i] == spaceId) {
+            *outIndex = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool iss_get_space_index_for_app(pid_t pid, const ISSSpaceInfo *info, unsigned int *outIndex) {
+    if (!info || !outIndex || info->spaceCount == 0) {
+        return false;
+    }
+    // Local availability check only -- cgs_symbols_available() gates every
+    // existing switch path and must not grow this feature's dependency.
+    if (&CGSCopySpacesForWindows == NULL || !cgs_symbols_available()) {
+        return false;
+    }
+    CGSConnectionID connection = CGSMainConnectionID();
+    if (connection == 0) {
+        return false;
+    }
+
+    // Compare against where we *will* be, not where CGS last settled: during
+    // rapid switch bursts the snapshot's currentIndex lags behind our own
+    // synthetic gestures, while the predictions cache is authoritative.
+    unsigned int predicted;
+    unsigned int effectiveCurrent =
+        get_prediction(info->displayID, &predicted) ? predicted : info->currentIndex;
+    if (effectiveCurrent >= info->spaceCount) {
+        effectiveCurrent = info->currentIndex;
+    }
+    uint64_t currentSpaceId =
+        effectiveCurrent < ISS_MAX_SPACES ? info->spaceIds[effectiveCurrent] : 0;
+
+    CFArrayRef windowList = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (!windowList) {
+        return false;
+    }
+    CFMutableArrayRef windowIds = iss_copy_layer0_window_ids_for_pid(windowList, pid);
+    CFRelease(windowList);
+    if (!windowIds) {
+        return false;
+    }
+
+    bool onCurrentSpace = false;
+    bool haveCandidate = false;
+    unsigned int candidateIndex = 0;
+
+    CFIndex windowCount = CFArrayGetCount(windowIds);
+    for (CFIndex i = 0; i < windowCount && !onCurrentSpace; i++) {
+        CFNumberRef windowNumber = (CFNumberRef)CFArrayGetValueAtIndex(windowIds, i);
+        CFArrayRef oneWindow = CFArrayCreate(NULL, (const void **)&windowNumber, 1, &kCFTypeArrayCallBacks);
+        if (!oneWindow) {
+            continue;
+        }
+        // Queried per window: a batched call returns an unattributed union of
+        // spaces, losing which window lives where.
+        CFArrayRef spaces = CGSCopySpacesForWindows(connection, kISSSpacesMaskAll, oneWindow);
+        CFRelease(oneWindow);
+        if (!spaces) {
+            continue;
+        }
+
+        CFIndex spaceEntryCount = CFArrayGetCount(spaces);
+        for (CFIndex j = 0; j < spaceEntryCount; j++) {
+            CFNumberRef idNumber = (CFNumberRef)CFArrayGetValueAtIndex(spaces, j);
+            int64_t rawId = 0;
+            if (!idNumber || CFGetTypeID(idNumber) != CFNumberGetTypeID()
+                || !CFNumberGetValue(idNumber, kCFNumberSInt64Type, &rawId) || rawId == 0) {
+                continue;
+            }
+            uint64_t spaceId = (uint64_t)rawId;
+
+            // Sticky/all-spaces windows report several spaces. If any of the
+            // app's windows is reachable on the current space, activating it
+            // needs no switch at all -- that beats any candidate.
+            if (currentSpaceId != 0 && spaceId == currentSpaceId) {
+                onCurrentSpace = true;
+                break;
+            }
+            unsigned int index;
+            if (!haveCandidate && iss_space_index_for_id(info->spaceIds, info->spaceCount, spaceId, &index)) {
+                haveCandidate = true;
+                candidateIndex = index;
+            }
+        }
+        CFRelease(spaces);
+    }
+    CFRelease(windowIds);
+
+    if (onCurrentSpace) {
+        *outIndex = effectiveCurrent;
+        return true;
+    }
+    if (haveCandidate) {
+        *outIndex = candidateIndex;
+        return true;
+    }
+    return false;
+}
+
+bool iss_switch_to_app(pid_t pid) {
+    ISSSpaceInfo info;
+    if (!iss_get_space_info(&info)) {
+        return false;
+    }
+
+    unsigned int targetIndex = 0;
+    if (!iss_get_space_index_for_app(pid, &info, &targetIndex)) {
+        return false;
+    }
+
+    // Same snapshot for lookup and switch; the current==target check inside
+    // provides the no-op path.
     return iss_switch_to_index_with_info(&info, targetIndex);
 }
 
