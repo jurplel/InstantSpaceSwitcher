@@ -2,12 +2,12 @@ import XCTest
 import ISS
 
 // Unit tests for the pure helpers behind iss_get_space_index_for_app:
-// iss_copy_layer0_window_ids_for_pid / iss_space_index_for_id.
+// iss_copy_layer0_windows_for_pid / iss_space_index_for_id.
 // Access non-static, header-omitted C functions via @_silgen_name, following
 // the OverlayDetectionTests precedent. No Accessibility permission required.
 
-@_silgen_name("iss_copy_layer0_window_ids_for_pid")
-private func iss_copy_layer0_window_ids_for_pid(
+@_silgen_name("iss_copy_layer0_windows_for_pid")
+private func iss_copy_layer0_windows_for_pid(
     _ windowList: CFArray, _ pid: Int32) -> Unmanaged<CFMutableArray>?
 
 @_silgen_name("iss_space_index_for_id")
@@ -29,11 +29,13 @@ final class AppSpaceLookupTests: XCTestCase {
     }
 
     private func windowIds(_ list: NSArray, pid: Int32) -> [Int]? {
-        guard let result = iss_copy_layer0_window_ids_for_pid(list as CFArray, pid) else {
+        guard let result = iss_copy_layer0_windows_for_pid(list as CFArray, pid) else {
             return nil
         }
         let array = result.takeRetainedValue() as NSArray
-        return array.compactMap { ($0 as? NSNumber)?.intValue }
+        return array.compactMap {
+            (($0 as? NSDictionary)?["kCGWindowNumber"] as? NSNumber)?.intValue
+        }
     }
 
     // MARK: - Window filtering

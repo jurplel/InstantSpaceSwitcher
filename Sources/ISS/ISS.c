@@ -684,21 +684,23 @@ bool iss_switch_to_index(unsigned int targetIndex) {
 // Mask for CGSCopySpacesForWindows: current | other | user space types.
 static const int kISSSpacesMaskAll = 7;
 
-/** @brief Collects the ids of a process's normal-level windows.
+/** @brief Collects a process's normal-level windows.
  *
  * Pure helper (exposed non-static for tests). Preserves window-list order,
- * which CGWindowListCopyWindowInfo reports roughly front-to-back.
+ * which CGWindowListCopyWindowInfo reports roughly front-to-back. Returns
+ * the window dictionaries themselves: callers need both kCGWindowNumber and
+ * kCGWindowIsOnscreen.
  *
  * @param windowList A CGWindowListCopyWindowInfo-style array of dictionaries.
  * @param pid Owner process to filter on.
- * @return A new array of kCGWindowNumber CFNumbers, or NULL if none matched.
+ * @return A new array of the matching window dictionaries, or NULL if none.
  */
-CFMutableArrayRef iss_copy_layer0_window_ids_for_pid(CFArrayRef windowList, pid_t pid) {
+CFMutableArrayRef iss_copy_layer0_windows_for_pid(CFArrayRef windowList, pid_t pid) {
     if (!windowList) {
         return NULL;
     }
 
-    CFMutableArrayRef windowIds = NULL;
+    CFMutableArrayRef windows = NULL;
     CFIndex count = CFArrayGetCount(windowList);
     for (CFIndex i = 0; i < count; i++) {
         const void *value = CFArrayGetValueAtIndex(windowList, i);
@@ -726,16 +728,16 @@ CFMutableArrayRef iss_copy_layer0_window_ids_for_pid(CFArrayRef windowList, pid_
             continue;
         }
 
-        if (!windowIds) {
-            windowIds = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
-            if (!windowIds) {
+        if (!windows) {
+            windows = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+            if (!windows) {
                 return NULL;
             }
         }
-        CFArrayAppendValue(windowIds, windowNumber);
+        CFArrayAppendValue(windows, window);
     }
 
-    return windowIds;
+    return windows;
 }
 
 /** @brief Maps a CGS space id to its index within a snapshot's id table.
@@ -794,9 +796,9 @@ bool iss_get_space_index_for_app(pid_t pid, const ISSSpaceInfo *info, unsigned i
     if (!windowList) {
         return false;
     }
-    CFMutableArrayRef windowIds = iss_copy_layer0_window_ids_for_pid(windowList, pid);
+    CFMutableArrayRef windows = iss_copy_layer0_windows_for_pid(windowList, pid);
     CFRelease(windowList);
-    if (!windowIds) {
+    if (!windows) {
         return false;
     }
 
@@ -804,9 +806,13 @@ bool iss_get_space_index_for_app(pid_t pid, const ISSSpaceInfo *info, unsigned i
     bool haveCandidate = false;
     unsigned int candidateIndex = 0;
 
-    CFIndex windowCount = CFArrayGetCount(windowIds);
+    CFIndex windowCount = CFArrayGetCount(windows);
     for (CFIndex i = 0; i < windowCount && !onCurrentSpace; i++) {
-        CFNumberRef windowNumber = (CFNumberRef)CFArrayGetValueAtIndex(windowIds, i);
+        CFDictionaryRef window = (CFDictionaryRef)CFArrayGetValueAtIndex(windows, i);
+        CFNumberRef windowNumber = (CFNumberRef)CFDictionaryGetValue(window, kCGWindowNumber);
+        bool onscreen =
+            CFDictionaryGetValue(window, kCGWindowIsOnscreen) == kCFBooleanTrue;
+
         CFArrayRef oneWindow = CFArrayCreate(NULL, (const void **)&windowNumber, 1, &kCFTypeArrayCallBacks);
         if (!oneWindow) {
             continue;
@@ -829,12 +835,18 @@ bool iss_get_space_index_for_app(pid_t pid, const ISSSpaceInfo *info, unsigned i
             }
             uint64_t spaceId = (uint64_t)rawId;
 
-            // Sticky/all-spaces windows report several spaces. If any of the
-            // app's windows is reachable on the current space, activating it
-            // needs no switch at all -- that beats any candidate.
             if (currentSpaceId != 0 && spaceId == currentSpaceId) {
-                onCurrentSpace = true;
-                break;
+                // Only a *visible* window makes the app reachable on the
+                // current space. Apps park invisible utility windows on the
+                // desktop space (Chrome keeps a small offscreen one), and a
+                // hidden or minimized window will not be revealed by
+                // activation either -- none of those should suppress the
+                // switch to where the app's real windows live.
+                if (onscreen) {
+                    onCurrentSpace = true;
+                    break;
+                }
+                continue;
             }
             unsigned int index;
             if (!haveCandidate && iss_space_index_for_id(info->spaceIds, info->spaceCount, spaceId, &index)) {
@@ -844,7 +856,7 @@ bool iss_get_space_index_for_app(pid_t pid, const ISSSpaceInfo *info, unsigned i
         }
         CFRelease(spaces);
     }
-    CFRelease(windowIds);
+    CFRelease(windows);
 
     if (onCurrentSpace) {
         *outIndex = effectiveCurrent;
