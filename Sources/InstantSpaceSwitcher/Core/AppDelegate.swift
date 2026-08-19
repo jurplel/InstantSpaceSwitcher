@@ -50,6 +50,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     followAppActivation = UserDefaults.standard.bool(forKey: "followAppActivation")
+    if followAppActivation {
+      DockAutoSwoosh.reassertDisabledIfNeeded()
+    }
 
     iss_set_switch_callback { newSpaceIndex in
       DispatchQueue.main.async {
@@ -242,6 +245,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   func setFollowAppActivation(_ enabled: Bool) {
     followAppActivation = enabled
+    if enabled {
+      DockAutoSwoosh.disableRememberingPrior()
+    } else {
+      DockAutoSwoosh.restorePrior()
+    }
   }
 
   func reregisterAllHotkeys() {
