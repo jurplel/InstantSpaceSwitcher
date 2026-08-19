@@ -19,6 +19,9 @@ final class FocusedWindowObserver {
   /// The pid currently being observed (0 when torn down).
   private(set) var observedPid: pid_t = 0
 
+  /// When the observer last switched to a new app.
+  private(set) var lastRetargetAt: Date = .distantPast
+
   /// Both are needed: some apps do not emit a focus *change* for their first
   /// window (creation is not a change), so kAXWindowCreated fills the gap of
   /// e.g. a status-item app opening its main window from scratch.
@@ -64,6 +67,7 @@ final class FocusedWindowObserver {
     observer = created
     appElement = app
     observedPid = pid
+    lastRetargetAt = Date()
   }
 
   func teardown() {

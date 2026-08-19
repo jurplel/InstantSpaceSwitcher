@@ -447,6 +447,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // churns there (e.g. while dragging windows between spaces).
     if iss_is_mission_control_active() || iss_is_expose_active() { return }
 
+    // An accessory app's FIRST focused-window report after it activates is
+    // just where some parked window happens to live -- a window switcher's
+    // preferences window, a status-item app's hidden panel. Following it
+    // yanks the user away mid-overlay (observed with AltTab). Real intents
+    // from accessory apps (1Password's "Open" click) arrive well after
+    // activation and still follow; regular apps are unaffected.
+    if Date().timeIntervalSince(focusObserver.lastRetargetAt) < 0.5,
+      let observedApp = NSRunningApplication(processIdentifier: focusObserver.observedPid),
+      observedApp.activationPolicy != .regular {
+      return
+    }
+
     focusRetry?.cancel()
     focusRetry = nil
 
