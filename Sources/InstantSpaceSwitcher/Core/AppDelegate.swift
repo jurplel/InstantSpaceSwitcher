@@ -3,6 +3,13 @@ import ApplicationServices
 import Combine
 import ISS
 
+/// When ISS last initiated a space switch itself. Written from the C switch
+/// callback (which cannot capture state) and read by the space-change
+/// observer; both run on the main thread.
+private enum SelfSwitchClock {
+  nonisolated(unsafe) static var last: Date = .distantPast
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
   private let menuBarController = MenuBarController()
@@ -63,6 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     iss_set_switch_callback { newSpaceIndex in
+      SelfSwitchClock.last = Date()
       DispatchQueue.main.async {
         OSDWindow.shared.show(message: "\(newSpaceIndex + 1)")
       }
@@ -362,7 +370,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       Task { @MainActor [weak self] in
         guard let self else { return }
         self.refreshSpaceInfo()
-        iss_reset_predictions()
+        // Reset predictions only for space changes ISS did not initiate.
+        // Right after our own switch, CGS still reports the pre-switch space
+        // for a while (it settles asynchronously); the prediction cache is
+        // the fresher source then, and resetting it made a quick follow-up
+        // switch resolve against the stale space and wrongly no-op.
+        if Date().timeIntervalSince(SelfSwitchClock.last) > 1.5 {
+          iss_reset_predictions()
+        }
         self.menuBarController.scheduleRefresh(after: 0.2)
       }
     }
