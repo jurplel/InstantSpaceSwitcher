@@ -15,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private var appActivationObserver: Any?
   private var followAppActivation = false
   private let focusObserver = FocusedWindowObserver()
+  private var focusRetry: DispatchWorkItem?
 
   func applicationWillFinishLaunching(_ notification: Notification) {
     NSAppleEventManager.shared().setEventHandler(
@@ -425,18 +426,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   /// that covers what app activation cannot: an already-active app ordering
   /// a window front, and focus moving between one app's windows that live on
   /// different spaces.
-  private func followFocusedWindow(_ element: AXUIElement) {
+  private func followFocusedWindow(_ element: AXUIElement, isRetry: Bool = false) {
     guard followAppActivation else { return }
     // Never jump while Mission Control or App Expose is open: window focus
     // churns there (e.g. while dragging windows between spaces).
     if iss_is_mission_control_active() || iss_is_expose_active() { return }
+
+    focusRetry?.cancel()
+    focusRetry = nil
+
     var windowId: UInt32 = 0
-    guard iss_window_id_for_ax_element(UnsafeRawPointer(Unmanaged.passUnretained(element).toOpaque()), &windowId) else {
+    let resolved = iss_window_id_for_ax_element(
+      UnsafeRawPointer(Unmanaged.passUnretained(element).toOpaque()), &windowId)
+      && iss_switch_to_window(windowId)
+
+    if resolved {
+      refreshSpaceInfo()
       return
     }
-    if iss_switch_to_window(windowId) {
-      refreshSpaceInfo()
+    if isRetry { return }
+
+    // A window that was just created can reach us before CGS has assigned it
+    // to a space, resolving to nothing. Retry once against the app's
+    // *then-current* focused window, but only if the user is still there.
+    let observedPid = focusObserver.observedPid
+    let retry = DispatchWorkItem { [weak self] in
+      MainActor.assumeIsolated {
+        guard let self,
+          self.followAppActivation,
+          NSWorkspace.shared.frontmostApplication?.processIdentifier == observedPid,
+          let window = self.focusObserver.focusedWindowElement()
+        else { return }
+        self.followFocusedWindow(window, isRetry: true)
+      }
     }
+    focusRetry = retry
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: retry)
   }
 
   private func stopObservingAppActivation() {

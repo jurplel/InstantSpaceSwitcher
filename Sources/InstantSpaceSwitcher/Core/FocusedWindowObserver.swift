@@ -13,12 +13,22 @@ import ApplicationServices
 /// source lives on the main run loop, so callbacks arrive on the main thread.
 @MainActor
 final class FocusedWindowObserver {
-  /// Called with the AX element of the newly focused window.
+  /// Called with the AX element of the newly focused (or created) window.
   var onFocusedWindow: ((AXUIElement) -> Void)?
+
+  /// The pid currently being observed (0 when torn down).
+  private(set) var observedPid: pid_t = 0
+
+  /// Both are needed: some apps do not emit a focus *change* for their first
+  /// window (creation is not a change), so kAXWindowCreated fills the gap of
+  /// e.g. a status-item app opening its main window from scratch.
+  private static let notifications: [CFString] = [
+    kAXFocusedWindowChangedNotification as CFString,
+    kAXWindowCreatedNotification as CFString,
+  ]
 
   private var observer: AXObserver?
   private var appElement: AXUIElement?
-  private var observedPid: pid_t = 0
 
   /// Points the observer at an application. No-ops when already observing it.
   func retarget(pid: pid_t) {
@@ -40,11 +50,14 @@ final class FocusedWindowObserver {
 
     let app = AXUIElementCreateApplication(pid)
     let refcon = Unmanaged.passUnretained(self).toOpaque()
+    // Focus-changed is the essential one; window-created is best-effort
+    // (a few apps never emit it).
     guard AXObserverAddNotification(
-      created, app, kAXFocusedWindowChangedNotification as CFString, refcon) == .success
+      created, app, Self.notifications[0], refcon) == .success
     else {
       return
     }
+    _ = AXObserverAddNotification(created, app, Self.notifications[1], refcon)
 
     CFRunLoopAddSource(
       CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .defaultMode)
@@ -56,13 +69,28 @@ final class FocusedWindowObserver {
   func teardown() {
     if let observer {
       if let appElement {
-        AXObserverRemoveNotification(
-          observer, appElement, kAXFocusedWindowChangedNotification as CFString)
+        for notification in Self.notifications {
+          AXObserverRemoveNotification(observer, appElement, notification)
+        }
       }
       CFRunLoopSourceInvalidate(AXObserverGetRunLoopSource(observer))
     }
     observer = nil
     appElement = nil
     observedPid = 0
+  }
+
+  /// The observed app's focused window right now, queried fresh -- for
+  /// retries after an event arrived before CGS had the window registered.
+  func focusedWindowElement() -> AXUIElement? {
+    guard let appElement else { return nil }
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(
+      appElement, kAXFocusedWindowAttribute as CFString, &value) == .success
+    else {
+      return nil
+    }
+    guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    return (value as! AXUIElement)
   }
 }
