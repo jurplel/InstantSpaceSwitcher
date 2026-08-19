@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private var cancellables = Set<AnyCancellable>()
   private var spaceChangeObserver: Any?
   private var appActivationObserver: Any?
+  private var followAppActivation = false
 
   func applicationWillFinishLaunching(_ notification: Notification) {
     NSAppleEventManager.shared().setEventHandler(
@@ -47,6 +48,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     if UserDefaults.standard.object(forKey: "overlayDetectionEnabled") as? Bool ?? true {
       iss_set_overlay_detection_enabled(true)
     }
+
+    followAppActivation = UserDefaults.standard.bool(forKey: "followAppActivation")
 
     iss_set_switch_callback { newSpaceIndex in
       DispatchQueue.main.async {
@@ -237,6 +240,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     menuBarController.setIconVisible(visible)
   }
 
+  func setFollowAppActivation(_ enabled: Bool) {
+    followAppActivation = enabled
+  }
+
   func reregisterAllHotkeys() {
     for identifier in HotkeyIdentifier.allCases {
       let combination = hotkeyStore.combination(for: identifier)
@@ -354,10 +361,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       forName: NSWorkspace.didActivateApplicationNotification,
       object: nil,
       queue: .main
-    ) { [weak self] _ in
+    ) { [weak self] notification in
+      // Extract the pid before hopping actors; Notification is not Sendable.
+      let activatedPid = (notification.userInfo?[NSWorkspace.applicationUserInfoKey]
+        as? NSRunningApplication)?.processIdentifier
       Task { @MainActor [weak self] in
-        self?.menuBarController.scheduleRefresh(after: 0.1)
+        guard let self else { return }
+        self.followAppActivationIfNeeded(activatedPid)
+        self.menuBarController.scheduleRefresh(after: 0.1)
       }
+    }
+  }
+
+  /// Jump to the activated app's space (Cmd-Tab, Dock clicks, other
+  /// switchers). Only meaningful with the Dock's workspaces-auto-swoosh
+  /// disabled, which the settings toggle manages; macOS then activates the
+  /// app without switching, and this fills the gap instantly. Failures are
+  /// silent: activation is ambient, unlike a deliberate hotkey press.
+  private func followAppActivationIfNeeded(_ pid: pid_t?) {
+    guard followAppActivation, let pid, pid != ProcessInfo.processInfo.processIdentifier else {
+      return
+    }
+    if iss_switch_to_app(pid) {
+      // Keep currentSpaceIndex/lastSpaceIndex coherent for the last-space
+      // hotkey, mirroring the other switch paths.
+      refreshSpaceInfo()
     }
   }
 
