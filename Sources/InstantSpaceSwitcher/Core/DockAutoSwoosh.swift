@@ -64,7 +64,35 @@ enum DockAutoSwoosh {
     // The relaunched Dock reads through cfprefsd; the write must be fully
     // synchronized before the restart or the old value can win.
     CFPreferencesAppSynchronize(dockDomain)
+
+    // macOS 27 can silently drop cross-application preference writes from
+    // this process while accepting them from a shell. Verify the write took;
+    // fall back to defaults(1), then verify again -- a toggle that cannot
+    // deliver must not pretend it did.
+    if currentValue() != value {
+      runDefaults(value)
+      CFPreferencesAppSynchronize(dockDomain)
+    }
+    guard currentValue() == value else {
+      NSLog("ISS: unable to change com.apple.dock %@ (blocked by the OS?); run manually: %@",
+            dockKey as String, value == nil
+              ? "defaults delete com.apple.dock workspaces-auto-swoosh && killall Dock"
+              : "defaults write com.apple.dock workspaces-auto-swoosh -bool \(value!) && killall Dock")
+      return
+    }
     restartDock()
+  }
+
+  private static func runDefaults(_ value: Bool?) {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
+    if let value {
+      process.arguments = ["write", "com.apple.dock", dockKey as String, "-bool", value ? "true" : "false"]
+    } else {
+      process.arguments = ["delete", "com.apple.dock", dockKey as String]
+    }
+    try? process.run()
+    process.waitUntilExit()
   }
 
   private static func restartDock() {
