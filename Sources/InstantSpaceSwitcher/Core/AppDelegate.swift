@@ -3,7 +3,39 @@ import ApplicationServices
 import Combine
 import ISS
 
-/// When ISS last initiated a space switch itself. Written from the C switch
+/// Opt-in diagnostic log of follow decisions, written to /tmp/iss-debug.log.
+///
+/// Off unless the `debugLogging` default is set, and read once at launch so a
+/// disabled log costs a single boolean test per decision:
+///
+///     defaults write com.interversehq.InstantSpaceSwitcher debugLogging -bool true
+///
+/// Useful when following does something unexpected: every decision records
+/// which rule allowed or blocked it.
+enum DebugLog {
+  private nonisolated(unsafe) static var handle: FileHandle?
+
+  /// Opens the log if the default is set. Call once at startup.
+  static func startIfEnabled() {
+    guard UserDefaults.standard.bool(forKey: "debugLogging") else { return }
+    let path = "/tmp/iss-debug.log"
+    if !FileManager.default.fileExists(atPath: path) {
+      FileManager.default.createFile(atPath: path, contents: nil)
+    }
+    handle = FileHandle(forWritingAtPath: path)
+    handle?.seekToEndOfFile()
+  }
+
+  static func log(_ message: @autoclosure () -> String) {
+    guard let handle else { return }
+    let stamp = ISO8601DateFormatter().string(from: Date())
+    if let data = "\(stamp) \(message())\n".data(using: .utf8) {
+      handle.write(data)
+    }
+  }
+}
+
+/// When ISS last initiated a space switch itself./// When ISS last initiated a space switch itself. Written from the C switch
 /// callback (which cannot capture state) and read by the space-change
 /// observer; both run on the main thread.
 private enum SelfSwitchClock {
@@ -67,6 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       iss_set_overlay_detection_enabled(true)
     }
 
+    DebugLog.startIfEnabled()
     followAppActivation = UserDefaults.standard.bool(forKey: "followAppActivation")
     focusObserver.onFocusedWindow = { [weak self] element in
       self?.followFocusedWindow(element)
@@ -449,23 +482,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   /// user intent from signals macOS also emits for its own reasons, so each
   /// of these marks a window where that inference is unreliable.
   private func followIsSafeRightNow(_ reason: String) -> Bool {
+    // A keystroke is deliberate user intent. The suppressions below all exist
+    // for activations with no input behind them -- system churn, another
+    // tool's space change, our own switch's aftermath -- so a recent keypress
+    // overrides every one of them.
+    if iss_keystroke_is_latest_intent(1.5) {
+      DebugLog.log("\(reason) ALLOWED by keystroke-latest")
+      return true
+    }
     // Ground truth from the event tap: a vertical/Mission Control gesture just
     // happened, so the activation and focus churn that follows is the system's,
     // not the user's. Checked before the overlay heuristics because those are
     // calibrated per macOS release and fail silently when Apple moves Dock
     // window layers (they stopped matching on macOS 27).
     if iss_recent_mission_control_gesture(2.0) {
+      DebugLog.log("\(reason) BLOCKED by mc-gesture")
       return false
     }
     // Another tool is driving space changes right now.
     if iss_recent_foreign_space_gesture(1.5) {
+      DebugLog.log("\(reason) BLOCKED by foreign")
       return false
     }
     if iss_is_mission_control_active() || iss_is_expose_active() {
+      DebugLog.log("\(reason) BLOCKED by overlay")
       return false
     }
     // Post-external-switch grace: see ExternalSwitchClock.
     if Date().timeIntervalSince(ExternalSwitchClock.last) < 2.0 {
+      DebugLog.log("\(reason) BLOCKED by external-switch")
       return false
     }
     return true
