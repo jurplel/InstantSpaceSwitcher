@@ -75,6 +75,25 @@ static bool swipeFired = false;
 // Gesture speed state
 static double gestureSpeed = 2000.0;
 
+// Monotonic timestamp of the last real vertical dock swipe -- the gesture
+// that opens Mission Control and App Expose. Those churn app activation and
+// window focus in ways the follow paths must not mistake for user intent.
+// Matched narrowly on purpose: other HID gesture types stream continuously
+// (pointer, scroll, and touch/force type 32 fire even while the machine is
+// idle), so anything broader suppresses following permanently. Recorded straight from the event tap, which is ground truth --
+// unlike the window-list overlay heuristics, which are calibrated per macOS
+// release and silently stop matching when Apple changes Dock window layers.
+static double lastNonHorizontalGestureAt = 0.0;
+
+// Monotonic timestamp of the last dock-control event posted by *another*
+// process. Tools like Mac Mouse Fix drive space switching by synthesizing
+// these, and the resulting space changes activate whichever app they reveal.
+// Following those activations cascades, so the follow paths stand down while
+// another tool is driving. Seen directly in the tap, which avoids depending on
+// the order in which macOS delivers its space-change and activation
+// notifications.
+static double lastForeignDockControlAt = 0.0;
+
 static ISSSwitchCallback switchCallback = NULL;
 
 // Predictions dictionary: DisplayID (CFStringRef) -> Index (CFNumberRef)
@@ -114,6 +133,15 @@ static bool iss_switch_with_info(const ISSSpaceInfo *info, ISSDirection directio
 static bool iss_should_block_switch(const ISSSpaceInfo *info, ISSDirection direction);
 static bool iss_switch_to_index_with_info(const ISSSpaceInfo *info, unsigned int targetIndex);
 
+static double iss_monotonic_seconds(void) {
+    static mach_timebase_info_data_t timebase;
+    if (timebase.denom == 0) {
+        mach_timebase_info(&timebase);
+    }
+    return (double)mach_absolute_time() * (double)timebase.numer
+           / (double)timebase.denom / 1e9;
+}
+
 // Perform a swipe-override switch: get space info, compute target, switch,
 // and notify the handler with the target index.
 static void swipe_override_switch(ISSDirection dir) {
@@ -144,10 +172,39 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
         return event;
     }
 
+    // Note the gesture before the swipe-override early return: the follow
+    // paths depend on this even when override is off.
+    {
+        CGSEventType rawType =
+            (CGSEventType)CGEventGetIntegerValueField(event, kCGSEventTypeField);
+        if (rawType == kCGSEventDockControl || rawType == kCGSEventGesture) {
+            pid_t rawSource =
+                (pid_t)CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID);
+            // Real HID gestures report sourcePid 0; anything else is
+            // synthetic -- ours, or another tool's.
+            if (rawSource != 0 && rawSource != getpid()
+                && rawType == kCGSEventDockControl) {
+                lastForeignDockControlAt = iss_monotonic_seconds();
+            }
+            if (rawSource == 0) {
+                uint32_t rawHid =
+                    (uint32_t)CGEventGetIntegerValueField(event, kCGEventGestureHIDType);
+                uint16_t rawMotion =
+                    (uint16_t)CGEventGetIntegerValueField(event, kCGEventGestureSwipeMotion);
+                bool verticalDockSwipe = rawHid == kIOHIDEventTypeDockSwipe
+                                         && rawMotion != kCGGestureMotionHorizontal;
+                if (verticalDockSwipe) {
+                    lastNonHorizontalGestureAt = iss_monotonic_seconds();
+                }
+            }
+        }
+    }
+
     if (!swipeOverrideEnabled) return event;
 
     CGSEventType eventType =
         (CGSEventType)CGEventGetIntegerValueField(event, kCGSEventTypeField);
+
 
     // Pass through synthetic events (non-HID source). Real gesture events
     // from the trackpad have sourcePid == 0 (HID kernel).
@@ -1037,6 +1094,20 @@ void iss_reset_predictions(void) {
     if (predictionsDict) {
         CFDictionaryRemoveAllValues(predictionsDict);
     }
+}
+
+bool iss_recent_foreign_space_gesture(double withinSeconds) {
+    if (lastForeignDockControlAt == 0.0) {
+        return false;
+    }
+    return (iss_monotonic_seconds() - lastForeignDockControlAt) < withinSeconds;
+}
+
+bool iss_recent_mission_control_gesture(double withinSeconds) {
+    if (lastNonHorizontalGestureAt == 0.0) {
+        return false;
+    }
+    return (iss_monotonic_seconds() - lastNonHorizontalGestureAt) < withinSeconds;
 }
 
 void iss_set_switch_callback(ISSSwitchCallback callback) {

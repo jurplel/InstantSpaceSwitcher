@@ -171,6 +171,32 @@ void iss_reset_predictions(void);
 // MARK: - Public API
 
 /**
+ * @brief Returns true when another process recently drove a space change.
+ *
+ * Third-party tools (e.g. Mac Mouse Fix) switch spaces by synthesizing
+ * dock-control events. The space changes that result activate whichever app
+ * they reveal, and following those activations cascades. Observed in the
+ * event tap, so it does not depend on notification ordering.
+ *
+ * @param withinSeconds Look-back window.
+ * @return true if such an event occurred within the window.
+ */
+bool iss_recent_foreign_space_gesture(double withinSeconds);
+
+/**
+ * @brief Returns true when a real non-horizontal gesture happened recently.
+ *
+ * Mission Control and App Exposé are opened with vertical swipes, which churn
+ * app activation and window focus; callers that follow those signals should
+ * stand down briefly afterwards. Observed directly by the event tap, so this
+ * does not depend on the per-release window-layer overlay heuristics.
+ *
+ * @param withinSeconds Look-back window.
+ * @return true if such a gesture occurred within the window.
+ */
+bool iss_recent_mission_control_gesture(double withinSeconds);
+
+/**
  * @brief Returns true when App Exposé is currently active.
  * Detects a Dock layer-18 overlay combined with 1-2 layer-20 windows.
  */
