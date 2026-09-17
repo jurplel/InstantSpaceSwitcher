@@ -94,6 +94,9 @@ static double lastNonHorizontalGestureAt = 0.0;
 // notifications.
 static double lastForeignDockControlAt = 0.0;
 
+// Monotonic timestamp of the last real keystroke seen by the tap.
+static double lastKeyDownAt = 0.0;
+
 static ISSSwitchCallback switchCallback = NULL;
 
 // Predictions dictionary: DisplayID (CFStringRef) -> Index (CFNumberRef)
@@ -170,6 +173,15 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         if (globalTap) CGEventTapEnable(globalTap, true);
         return event;
+    }
+
+    // A keystroke is unambiguous fresh intent, so it ends any Mission Control
+    // gesture suppression immediately: opening and closing Mission Control arms
+    // two vertical-swipe timestamps, and without this a Cmd-Tab in the second
+    // or two afterwards would silently fail to follow.
+    if (type == kCGEventKeyDown) {
+        lastNonHorizontalGestureAt = 0.0;
+        lastKeyDownAt = iss_monotonic_seconds();
     }
 
     // Note the gesture before the swipe-override early return: the follow
@@ -1094,6 +1106,26 @@ void iss_reset_predictions(void) {
     if (predictionsDict) {
         CFDictionaryRemoveAllValues(predictionsDict);
     }
+}
+
+bool iss_keystroke_is_latest_intent(double withinSeconds) {
+    if (lastKeyDownAt == 0.0) {
+        return false;
+    }
+    if (iss_monotonic_seconds() - lastKeyDownAt >= withinSeconds) {
+        return false;
+    }
+    // Recency alone is not intent: people type continuously, so a keystroke a
+    // second ago must not authorise following the churn from a gesture made
+    // since. The keystroke has to be the most recent cause, not merely a
+    // recent one.
+    if (lastNonHorizontalGestureAt > lastKeyDownAt) {
+        return false;
+    }
+    if (lastForeignDockControlAt > lastKeyDownAt) {
+        return false;
+    }
+    return true;
 }
 
 bool iss_recent_foreign_space_gesture(double withinSeconds) {

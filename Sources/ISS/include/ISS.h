@@ -171,6 +171,21 @@ void iss_reset_predictions(void);
 // MARK: - Public API
 
 /**
+ * @brief Returns true when a keystroke is the most recent expression of intent.
+ *
+ * A keystroke is unambiguous user intent, unlike an app activation, which
+ * macOS also emits as a side effect of its own space changes. Callers use it
+ * to allow following that the timing-based suppressions would otherwise block
+ * -- but only when no gesture or foreign space change has happened since, so
+ * that continuous typing cannot authorise following unrelated churn.
+ *
+ * @param withinSeconds Look-back window.
+ * @return true if a key was pressed within the window and nothing has
+ *         superseded it.
+ */
+bool iss_keystroke_is_latest_intent(double withinSeconds);
+
+/**
  * @brief Returns true when another process recently drove a space change.
  *
  * Third-party tools (e.g. Mac Mouse Fix) switch spaces by synthesizing
