@@ -10,6 +10,15 @@ private enum SelfSwitchClock {
   nonisolated(unsafe) static var last: Date = .distantPast
 }
 
+/// When a space change ISS did NOT initiate was last observed. App
+/// activations that arrive just after one are side-effects of that switch
+/// (the newly revealed app becoming frontmost), not user intent -- and CGS
+/// still reports the pre-switch space, so following them computes a relative
+/// move from a stale base and overshoots.
+private enum ExternalSwitchClock {
+  nonisolated(unsafe) static var last: Date = .distantPast
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
   private let menuBarController = MenuBarController()
@@ -375,8 +384,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // for a while (it settles asynchronously); the prediction cache is
         // the fresher source then, and resetting it made a quick follow-up
         // switch resolve against the stale space and wrongly no-op.
-        if Date().timeIntervalSince(SelfSwitchClock.last) > 1.5 {
+        // Classify with ground truth, not timing alone: when another tool or
+        // a Mission Control gesture is driving, the change is not ours even
+        // if we also switched a moment ago. Misreading those as ours kept a
+        // prediction cache that now points at the wrong space, which is what
+        // sent follows cascading during a Mac Mouse Fix drag.
+        let drivenByOthers = iss_recent_foreign_space_gesture(1.5)
+          || iss_recent_mission_control_gesture(2.0)
+        let ourOwn = !drivenByOthers
+          && Date().timeIntervalSince(SelfSwitchClock.last) <= 1.5
+        if !ourOwn {
           iss_reset_predictions()
+          ExternalSwitchClock.last = Date()
         }
         self.menuBarController.scheduleRefresh(after: 0.2)
       }
@@ -426,10 +445,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   /// disabled, which the settings toggle manages; macOS then activates the
   /// app without switching, and this fills the gap instantly. Failures are
   /// silent: activation is ambient, unlike a deliberate hotkey press.
+  /// Conditions under which neither follow path should act. Both paths infer
+  /// user intent from signals macOS also emits for its own reasons, so each
+  /// of these marks a window where that inference is unreliable.
+  private func followIsSafeRightNow(_ reason: String) -> Bool {
+    // Ground truth from the event tap: a vertical/Mission Control gesture just
+    // happened, so the activation and focus churn that follows is the system's,
+    // not the user's. Checked before the overlay heuristics because those are
+    // calibrated per macOS release and fail silently when Apple moves Dock
+    // window layers (they stopped matching on macOS 27).
+    if iss_recent_mission_control_gesture(2.0) {
+      return false
+    }
+    // Another tool is driving space changes right now.
+    if iss_recent_foreign_space_gesture(1.5) {
+      return false
+    }
+    if iss_is_mission_control_active() || iss_is_expose_active() {
+      return false
+    }
+    // Post-external-switch grace: see ExternalSwitchClock.
+    if Date().timeIntervalSince(ExternalSwitchClock.last) < 2.0 {
+      return false
+    }
+    return true
+  }
+
   private func followAppActivationIfNeeded(_ pid: pid_t?) {
     guard followAppActivation, let pid, pid != ProcessInfo.processInfo.processIdentifier else {
       return
     }
+    guard followIsSafeRightNow("fastpath") else { return }
     if iss_switch_to_app(pid) {
       // Keep currentSpaceIndex/lastSpaceIndex coherent for the last-space
       // hotkey, mirroring the other switch paths.
@@ -443,9 +489,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   /// different spaces.
   private func followFocusedWindow(_ element: AXUIElement, isRetry: Bool = false) {
     guard followAppActivation else { return }
-    // Never jump while Mission Control or App Expose is open: window focus
-    // churns there (e.g. while dragging windows between spaces).
-    if iss_is_mission_control_active() || iss_is_expose_active() { return }
+    guard followIsSafeRightNow("axfollow") else { return }
 
     // An accessory app's FIRST focused-window report after it activates is
     // just where some parked window happens to live -- a window switcher's
