@@ -347,7 +347,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   private func refreshSpaceInfo() {
     var info = ISSSpaceInfo()
-    if iss_get_menubar_space_info(&info) {
+    if iss_get_global_space_info(&info) {
       if currentSpaceIndex != info.currentIndex {
         lastSpaceIndex = currentSpaceIndex
         currentSpaceIndex = info.currentIndex
