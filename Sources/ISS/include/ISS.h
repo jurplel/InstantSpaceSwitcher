@@ -49,6 +49,13 @@ bool iss_get_space_info(ISSSpaceInfo *info);
 bool iss_get_menubar_space_info(ISSSpaceInfo *info);
 
 /**
+ * @brief Retrieves global space info aggregated across all managed displays.
+ * @param info Output pointer receiving global zero-based currentIndex and total spaceCount.
+ * @return true on success, false if unavailable (e.g. API failure)
+ */
+bool iss_get_global_space_info(ISSSpaceInfo *info);
+
+/**
  * @brief Determines if a move in the given direction is allowed for the info.
  * @param info Space info snapshot.
  * @param direction Desired direction to move.
