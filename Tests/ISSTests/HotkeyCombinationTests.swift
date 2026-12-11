@@ -145,6 +145,17 @@ final class HotkeyCombinationTests: XCTestCase {
         }
     }
 
+    func testLastSpaceDefaultHotkeyUsesReturnKey() {
+        let combination = HotkeyCombination.defaultLastSpace
+
+        XCTAssertEqual(combination.keyCode, UInt32(kVK_Return))
+        XCTAssertEqual(combination.displayKey, "↩")
+        XCTAssertEqual(
+            combination.keyEquivalent,
+            String(Character(UnicodeScalar(NSCarriageReturnCharacter)!))
+        )
+    }
+
     func testSpaceSixteenHotkeyCanBeSavedAndLoaded() {
         let suiteName = "HotkeyStoreTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
