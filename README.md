@@ -42,6 +42,14 @@ cd InstantSpaceSwitcher
 open ./build/InstantSpaceSwitcher.app
 ```
 
+Builds are signed ad hoc by default, so macOS asks for the Accessibility
+permission again after every rebuild. To keep it, sign with a certificate, such
+as the free one from Xcode → Settings → Accounts → Manage Certificates:
+
+```sh
+ISS_SIGN_IDENTITY="Apple Development" ./dist/build.sh
+```
+
 ### Troubleshooting / First time startup
 
 1. When opening the app the first time you are likely to run into any of the following warnings:

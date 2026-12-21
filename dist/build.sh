@@ -98,8 +98,12 @@ echo "Injecting git SHA: ${GIT_SHA}"
 /usr/libexec/PlistBuddy -c "Set :GitCommitHash ${GIT_SHA}" "${APP_BUNDLE}/Contents/Info.plist"
 
 echo ""
-echo "Signing (ad-hoc)..."
-codesign --force --deep --sign - "${APP_BUNDLE}"
+# An ad-hoc signature changes with every build, so macOS forgets the app's
+# Accessibility permission each time. Set ISS_SIGN_IDENTITY to a certificate
+# (for example "Apple Development") to keep it across rebuilds.
+SIGN_IDENTITY="${ISS_SIGN_IDENTITY:--}"
+echo "Signing (${ISS_SIGN_IDENTITY:-ad-hoc})..."
+codesign --force --deep --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"
 
 echo ""
 echo "App bundled at $(pwd)/${APP_BUNDLE} (${BUILD_CONFIG})"
