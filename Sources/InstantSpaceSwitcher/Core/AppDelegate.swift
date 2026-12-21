@@ -3,54 +3,6 @@ import ApplicationServices
 import Combine
 import ISS
 
-/// Opt-in diagnostic log of follow decisions, written to /tmp/iss-debug.log.
-///
-/// Off unless the `debugLogging` default is set, and read once at launch so a
-/// disabled log costs a single boolean test per decision:
-///
-///     defaults write com.interversehq.InstantSpaceSwitcher debugLogging -bool true
-///
-/// Useful when following does something unexpected: every decision records
-/// which rule allowed or blocked it.
-enum DebugLog {
-  private nonisolated(unsafe) static var handle: FileHandle?
-
-  /// Opens the log if the default is set. Call once at startup.
-  static func startIfEnabled() {
-    guard UserDefaults.standard.bool(forKey: "debugLogging") else { return }
-    let path = "/tmp/iss-debug.log"
-    if !FileManager.default.fileExists(atPath: path) {
-      FileManager.default.createFile(atPath: path, contents: nil)
-    }
-    handle = FileHandle(forWritingAtPath: path)
-    handle?.seekToEndOfFile()
-  }
-
-  static func log(_ message: @autoclosure () -> String) {
-    guard let handle else { return }
-    let stamp = ISO8601DateFormatter().string(from: Date())
-    if let data = "\(stamp) \(message())\n".data(using: .utf8) {
-      handle.write(data)
-    }
-  }
-}
-
-/// When ISS last initiated a space switch itself./// When ISS last initiated a space switch itself. Written from the C switch
-/// callback (which cannot capture state) and read by the space-change
-/// observer; both run on the main thread.
-private enum SelfSwitchClock {
-  nonisolated(unsafe) static var last: Date = .distantPast
-}
-
-/// When a space change ISS did NOT initiate was last observed. App
-/// activations that arrive just after one are side-effects of that switch
-/// (the newly revealed app becoming frontmost), not user intent -- and CGS
-/// still reports the pre-switch space, so following them computes a relative
-/// move from a stale base and overshoots.
-private enum ExternalSwitchClock {
-  nonisolated(unsafe) static var last: Date = .distantPast
-}
-
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
   private let menuBarController = MenuBarController()
@@ -61,9 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private var cancellables = Set<AnyCancellable>()
   private var spaceChangeObserver: Any?
   private var appActivationObserver: Any?
-  private var followAppActivation = false
-  private let focusObserver = FocusedWindowObserver()
-  private var focusRetry: DispatchWorkItem?
+  private let follower = AppFollower()
 
   func applicationWillFinishLaunching(_ notification: Notification) {
     NSAppleEventManager.shared().setEventHandler(
@@ -100,19 +50,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     DebugLog.startIfEnabled()
-    followAppActivation = UserDefaults.standard.bool(forKey: "followAppActivation")
-    focusObserver.onFocusedWindow = { [weak self] element in
-      self?.followFocusedWindow(element)
-    }
-    if followAppActivation {
+    follower.onFollow = { [weak self] in self?.refreshSpaceInfo() }
+    if UserDefaults.standard.bool(forKey: "followAppActivation") {
       DockAutoSwoosh.reassertDisabledIfNeeded()
-      if let frontmost = NSWorkspace.shared.frontmostApplication {
-        focusObserver.retarget(pid: frontmost.processIdentifier)
-      }
+      follower.setEnabled(true)
     }
 
     iss_set_switch_callback { newSpaceIndex in
-      SelfSwitchClock.last = Date()
       DispatchQueue.main.async {
         OSDWindow.shared.show(message: "\(newSpaceIndex + 1)")
       }
@@ -324,16 +268,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   func setFollowAppActivation(_ enabled: Bool) {
-    followAppActivation = enabled
     if enabled {
       DockAutoSwoosh.disableRememberingPrior()
-      if let frontmost = NSWorkspace.shared.frontmostApplication {
-        focusObserver.retarget(pid: frontmost.processIdentifier)
-      }
     } else {
       DockAutoSwoosh.restorePrior()
-      focusObserver.teardown()
     }
+    follower.setEnabled(enabled)
   }
 
   func reregisterAllHotkeys() {
@@ -446,24 +386,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       Task { @MainActor [weak self] in
         guard let self else { return }
         self.refreshSpaceInfo()
-        // Reset predictions only for space changes ISS did not initiate.
-        // Right after our own switch, CGS still reports the pre-switch space
-        // for a while (it settles asynchronously); the prediction cache is
-        // the fresher source then, and resetting it made a quick follow-up
-        // switch resolve against the stale space and wrongly no-op.
-        // Classify with ground truth, not timing alone: when another tool or
-        // a Mission Control gesture is driving, the change is not ours even
-        // if we also switched a moment ago. Misreading those as ours kept a
-        // prediction cache that now points at the wrong space, which is what
-        // sent follows cascading during a Mac Mouse Fix drag.
-        let drivenByOthers = iss_recent_foreign_space_gesture(1.5)
-          || iss_recent_mission_control_gesture(2.0)
-        let ourOwn = !drivenByOthers
-          && Date().timeIntervalSince(SelfSwitchClock.last) <= 1.5
-        if !ourOwn {
-          iss_reset_predictions()
-          ExternalSwitchClock.last = Date()
-        }
+        iss_reset_predictions()
         self.menuBarController.scheduleRefresh(after: 0.2)
       }
     }
@@ -482,136 +405,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       forName: NSWorkspace.didActivateApplicationNotification,
       object: nil,
       queue: .main
-    ) { [weak self] notification in
-      // Extract what we need before hopping actors; Notification is not Sendable.
-      // Only regular apps qualify: Cmd-Tab does not list accessory apps and
-      // they have no Dock icon, so an accessory activation is a status-item
-      // click (Mullvad, 1Password, ...) whose popover opens on the current
-      // space -- following their parked windows would yank the user away.
-      let activatedApp = notification.userInfo?[NSWorkspace.applicationUserInfoKey]
-        as? NSRunningApplication
-      let observedPid = activatedApp?.processIdentifier
-      let activatedPid = activatedApp?.activationPolicy == .regular
-        ? activatedApp?.processIdentifier : nil
+    ) { [weak self] _ in
       Task { @MainActor [weak self] in
-        guard let self else { return }
-        // The focus observer tracks every active app, accessory ones
-        // included: their window-level events (a status-item app ordering
-        // its main window front) are exactly what activation cannot see.
-        if self.followAppActivation, let observedPid {
-          self.focusObserver.retarget(pid: observedPid)
-        }
-        self.followAppActivationIfNeeded(activatedPid)
-        self.menuBarController.scheduleRefresh(after: 0.1)
+        self?.menuBarController.scheduleRefresh(after: 0.1)
       }
     }
-  }
-
-  /// Jump to the activated app's space (Cmd-Tab, Dock clicks, other
-  /// switchers). Only meaningful with the Dock's workspaces-auto-swoosh
-  /// disabled, which the settings toggle manages; macOS then activates the
-  /// app without switching, and this fills the gap instantly. Failures are
-  /// silent: activation is ambient, unlike a deliberate hotkey press.
-  /// Conditions under which neither follow path should act. Both paths infer
-  /// user intent from signals macOS also emits for its own reasons, so each
-  /// of these marks a window where that inference is unreliable.
-  private func followIsSafeRightNow(_ reason: String) -> Bool {
-    // A keystroke is deliberate user intent. The suppressions below all exist
-    // for activations with no input behind them -- system churn, another
-    // tool's space change, our own switch's aftermath -- so a recent keypress
-    // overrides every one of them.
-    if iss_keystroke_is_latest_intent(1.5) {
-      DebugLog.log("\(reason) ALLOWED by keystroke-latest")
-      return true
-    }
-    // Ground truth from the event tap: a vertical/Mission Control gesture just
-    // happened, so the activation and focus churn that follows is the system's,
-    // not the user's. Checked before the overlay heuristics because those are
-    // calibrated per macOS release and fail silently when Apple moves Dock
-    // window layers (they stopped matching on macOS 27).
-    if iss_recent_mission_control_gesture(2.0) {
-      DebugLog.log("\(reason) BLOCKED by mc-gesture")
-      return false
-    }
-    // Another tool is driving space changes right now.
-    if iss_recent_foreign_space_gesture(1.5) {
-      DebugLog.log("\(reason) BLOCKED by foreign")
-      return false
-    }
-    if iss_is_mission_control_active() || iss_is_expose_active() {
-      DebugLog.log("\(reason) BLOCKED by overlay")
-      return false
-    }
-    // Post-external-switch grace: see ExternalSwitchClock.
-    if Date().timeIntervalSince(ExternalSwitchClock.last) < 2.0 {
-      DebugLog.log("\(reason) BLOCKED by external-switch")
-      return false
-    }
-    return true
-  }
-
-  private func followAppActivationIfNeeded(_ pid: pid_t?) {
-    guard followAppActivation, let pid, pid != ProcessInfo.processInfo.processIdentifier else {
-      return
-    }
-    guard followIsSafeRightNow("fastpath") else { return }
-    if iss_switch_to_app(pid) {
-      // Keep currentSpaceIndex/lastSpaceIndex coherent for the last-space
-      // hotkey, mirroring the other switch paths.
-      refreshSpaceInfo()
-    }
-  }
-
-  /// Follows a newly focused window to its space -- the window-level signal
-  /// that covers what app activation cannot: an already-active app ordering
-  /// a window front, and focus moving between one app's windows that live on
-  /// different spaces.
-  private func followFocusedWindow(_ element: AXUIElement, isRetry: Bool = false) {
-    guard followAppActivation else { return }
-    guard followIsSafeRightNow("axfollow") else { return }
-
-    // An accessory app's FIRST focused-window report after it activates is
-    // just where some parked window happens to live -- a window switcher's
-    // preferences window, a status-item app's hidden panel. Following it
-    // yanks the user away mid-overlay (observed with AltTab). Real intents
-    // from accessory apps (1Password's "Open" click) arrive well after
-    // activation and still follow; regular apps are unaffected.
-    if Date().timeIntervalSince(focusObserver.lastRetargetAt) < 0.5,
-      let observedApp = NSRunningApplication(processIdentifier: focusObserver.observedPid),
-      observedApp.activationPolicy != .regular {
-      return
-    }
-
-    focusRetry?.cancel()
-    focusRetry = nil
-
-    var windowId: UInt32 = 0
-    let resolved = iss_window_id_for_ax_element(
-      UnsafeRawPointer(Unmanaged.passUnretained(element).toOpaque()), &windowId)
-      && iss_switch_to_window(windowId)
-
-    if resolved {
-      refreshSpaceInfo()
-      return
-    }
-    if isRetry { return }
-
-    // A window that was just created can reach us before CGS has assigned it
-    // to a space, resolving to nothing. Retry once against the app's
-    // *then-current* focused window, but only if the user is still there.
-    let observedPid = focusObserver.observedPid
-    let retry = DispatchWorkItem { [weak self] in
-      MainActor.assumeIsolated {
-        guard let self,
-          self.followAppActivation,
-          NSWorkspace.shared.frontmostApplication?.processIdentifier == observedPid,
-          let window = self.focusObserver.focusedWindowElement()
-        else { return }
-        self.followFocusedWindow(window, isRetry: true)
-      }
-    }
-    focusRetry = retry
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: retry)
   }
 
   private func stopObservingAppActivation() {

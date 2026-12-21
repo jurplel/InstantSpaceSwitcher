@@ -6,8 +6,10 @@
 #include <CoreGraphics/CGEventTypes.h>
 #include <assert.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <float.h>
 #include <mach/mach_time.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -51,6 +53,9 @@ typedef CF_ENUM(uint16_t, CGGestureMotion) {
     kCGGestureMotionHorizontal = 1,
 };
 
+// "type" of a space in CGSCopyManagedDisplaySpaces; ordinary desktops are 0.
+static const int kCGSSpaceTypeFullScreen = 4;
+
 typedef int32_t CGSConnectionID;
 typedef uint64_t CGSSpaceID;
 
@@ -64,6 +69,7 @@ extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *outWind
 static CFMachPortRef globalTap = NULL;
 static CFRunLoopSourceRef globalSource = NULL;
 
+
 // Overlay detection state
 static bool overlayDetectionEnabled = false;
 
@@ -72,33 +78,19 @@ static bool swipeOverrideEnabled = false;
 static bool swipeTracking = false;
 static bool swipeFired = false;
 
-// Our macOS 27 swipes re-enter the tap with sourcePid == 0, so count them out instead
+// On macOS 27.0 our swipes re-enter the tap with sourcePid == 0, exactly like a
+// real trackpad swipe, so they are counted out instead. Later releases (seen on
+// 27.3.1) keep our pid; once one of ours arrives that way the count is retired,
+// because counting could let a real trackpad event slip past the override.
 static unsigned int syntheticEventsToPassThrough = 0;
+static bool ownEventsCarryPid = false;
 
 // Gesture speed state
 static double gestureSpeed = 2000.0;
 
-// Monotonic timestamp of the last real vertical dock swipe -- the gesture
-// that opens Mission Control and App Expose. Those churn app activation and
-// window focus in ways the follow paths must not mistake for user intent.
-// Matched narrowly on purpose: other HID gesture types stream continuously
-// (pointer, scroll, and touch/force type 32 fire even while the machine is
-// idle), so anything broader suppresses following permanently. Recorded straight from the event tap, which is ground truth --
-// unlike the window-list overlay heuristics, which are calibrated per macOS
-// release and silently stop matching when Apple changes Dock window layers.
-static double lastNonHorizontalGestureAt = 0.0;
-
-// Monotonic timestamp of the last dock-control event posted by *another*
-// process. Tools like Mac Mouse Fix drive space switching by synthesizing
-// these, and the resulting space changes activate whichever app they reveal.
-// Following those activations cascades, so the follow paths stand down while
-// another tool is driving. Seen directly in the tap, which avoids depending on
-// the order in which macOS delivers its space-change and activation
-// notifications.
-static double lastForeignDockControlAt = 0.0;
-
-// Monotonic timestamp of the last real keystroke seen by the tap.
-static double lastKeyDownAt = 0.0;
+// Set when someone else has gestured since our last swipe: another tool, or the
+// user on a trackpad we do not intercept. Our prediction no longer holds then.
+static bool movedByOthers = false;
 
 static ISSSwitchCallback switchCallback = NULL;
 
@@ -110,11 +102,21 @@ static CFMutableDictionaryRef predictionsDict = NULL;
 // hop. Trusting either during a burst makes us overshoot past the last space,
 // which on macOS 27 wedges the Dock (black screen) until it times out. Keep
 // predictions authoritative until the Dock has been quiet for this long.
-static const CFTimeInterval kPredictionTTL = 1.0;
-static CFAbsoluteTime lastGestureTime = 0;
+static const double kPredictionTTL = 1.0;
+static double lastOwnGestureAt = 0.0;
+
+static double iss_monotonic_seconds(void) {
+    static mach_timebase_info_data_t timebase;
+    if (timebase.denom == 0) {
+        mach_timebase_info(&timebase);
+    }
+    return (double)mach_absolute_time() * (double)timebase.numer
+           / (double)timebase.denom / 1e9;
+}
 
 static bool gestures_in_flight(void) {
-    return CFAbsoluteTimeGetCurrent() - lastGestureTime < kPredictionTTL;
+    return lastOwnGestureAt != 0.0
+        && iss_monotonic_seconds() - lastOwnGestureAt < kPredictionTTL;
 }
 
 static bool get_prediction(const char *displayID, unsigned int *outIndex) {
@@ -159,15 +161,6 @@ static bool iss_switch_with_info(const ISSSpaceInfo *info, ISSDirection directio
 static bool iss_should_block_switch(const ISSSpaceInfo *info, ISSDirection direction);
 static bool iss_switch_to_index_with_info(const ISSSpaceInfo *info, unsigned int targetIndex);
 
-static double iss_monotonic_seconds(void) {
-    static mach_timebase_info_data_t timebase;
-    if (timebase.denom == 0) {
-        mach_timebase_info(&timebase);
-    }
-    return (double)mach_absolute_time() * (double)timebase.numer
-           / (double)timebase.denom / 1e9;
-}
-
 static ISSDirection iss_direction_from_gesture_value(double value) {
     // Map the intercepted gesture value to the app's logical direction.
     return value > 0.0 ? ISSDirectionRight : ISSDirectionLeft;
@@ -207,64 +200,44 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
 
     CGSEventType eventType =
         (CGSEventType)CGEventGetIntegerValueField(event, kCGSEventTypeField);
+    if (eventType != kCGSEventDockControl && eventType != kCGSEventGesture) {
+        return event;
+    }
+
+    // Real gestures from the trackpad report sourcePid 0; anything else is
+    // synthetic -- ours, or another tool's.
+    const pid_t sourcePid = (pid_t)CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID);
+    if (sourcePid == getpid()) {
+        ownEventsCarryPid = true;
+        syntheticEventsToPassThrough = 0;
+        return event;
+    }
+    if (sourcePid != 0) {
+        if (eventType == kCGSEventDockControl) {
+            movedByOthers = true;
+        }
+        return event;
+    }
 
     // Our own events come back within milliseconds; a count left over after the
     // burst would let real trackpad swipes slip past the override
     if (syntheticEventsToPassThrough > 0 && !gestures_in_flight()) {
         syntheticEventsToPassThrough = 0;
     }
-
-    if (syntheticEventsToPassThrough > 0 &&
-        (eventType == kCGSEventDockControl || eventType == kCGSEventGesture)) {
+    if (syntheticEventsToPassThrough > 0) {
         syntheticEventsToPassThrough--;
         return event;
     }
 
-    // A keystroke is unambiguous fresh intent, so it ends any Mission Control
-    // gesture suppression immediately: opening and closing Mission Control arms
-    // two vertical-swipe timestamps, and without this a Cmd-Tab in the second
-    // or two afterwards would silently fail to follow.
-    if (type == kCGEventKeyDown) {
-        lastNonHorizontalGestureAt = 0.0;
-        lastKeyDownAt = iss_monotonic_seconds();
-    }
-
-    // Note the gesture before the swipe-override early return: the follow
-    // paths depend on this even when override is off.
-    {
-        CGSEventType rawType =
-            (CGSEventType)CGEventGetIntegerValueField(event, kCGSEventTypeField);
-        if (rawType == kCGSEventDockControl || rawType == kCGSEventGesture) {
-            pid_t rawSource =
-                (pid_t)CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID);
-            // Real HID gestures report sourcePid 0; anything else is
-            // synthetic -- ours, or another tool's.
-            if (rawSource != 0 && rawSource != getpid()
-                && rawType == kCGSEventDockControl) {
-                lastForeignDockControlAt = iss_monotonic_seconds();
-            }
-            if (rawSource == 0) {
-                uint32_t rawHid =
-                    (uint32_t)CGEventGetIntegerValueField(event, kCGEventGestureHIDType);
-                uint16_t rawMotion =
-                    (uint16_t)CGEventGetIntegerValueField(event, kCGEventGestureSwipeMotion);
-                bool verticalDockSwipe = rawHid == kIOHIDEventTypeDockSwipe
-                                         && rawMotion != kCGGestureMotionHorizontal;
-                if (verticalDockSwipe) {
-                    lastNonHorizontalGestureAt = iss_monotonic_seconds();
-                }
-            }
-        }
+    const bool isDockSwipe =
+        CGEventGetIntegerValueField(event, kCGEventGestureHIDType) == kIOHIDEventTypeDockSwipe;
+    const bool isHorizontal =
+        CGEventGetIntegerValueField(event, kCGEventGestureSwipeMotion) == kCGGestureMotionHorizontal;
+    if (isDockSwipe && (!swipeOverrideEnabled || !isHorizontal)) {
+        movedByOthers = true;
     }
 
     if (!swipeOverrideEnabled) return event;
-
-    // Pass through synthetic events (non-HID source). Real gesture events
-    // from the trackpad have sourcePid == 0 (HID kernel).
-    if (eventType == kCGSEventDockControl || eventType == kCGSEventGesture) {
-        pid_t sourcePid = (pid_t)CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID);
-        if (sourcePid != 0) return event;
-    }
 
     if (eventType == kCGSEventDockControl) {
         uint32_t hidType =
@@ -357,6 +330,7 @@ static bool extract_space_info_from_display(CFDictionaryRef displayDict,
 
     memset(outInfo->displayID, 0, sizeof(outInfo->displayID));
     memset(outInfo->spaceIds, 0, sizeof(outInfo->spaceIds));
+    outInfo->currentIsFullScreen = false;
     CFStringRef identifier = (CFStringRef)CFDictionaryGetValue(displayDict, CFSTR("Display Identifier"));
     if (identifier && CFGetTypeID(identifier) == CFStringGetTypeID()) {
         CFStringGetCString(identifier, outInfo->displayID, sizeof(outInfo->displayID), kCFStringEncodingUTF8);
@@ -375,6 +349,12 @@ static bool extract_space_info_from_display(CFDictionaryRef displayDict,
         CFNumberRef currentSpaceID = (CFNumberRef)CFDictionaryGetValue(currentSpaceDict, CFSTR("id64"));
         if (currentSpaceID && CFGetTypeID(currentSpaceID) == CFNumberGetTypeID()) {
             CFNumberGetValue(currentSpaceID, kCFNumberSInt64Type, &displayActiveSpace);
+        }
+        CFNumberRef spaceType = (CFNumberRef)CFDictionaryGetValue(currentSpaceDict, CFSTR("type"));
+        int type = 0;
+        if (spaceType && CFGetTypeID(spaceType) == CFNumberGetTypeID()
+            && CFNumberGetValue(spaceType, kCFNumberIntType, &type)) {
+            outInfo->currentIsFullScreen = type == kCGSSpaceTypeFullScreen;
         }
     }
     
@@ -644,7 +624,7 @@ static bool iss_post_modern_dock_swipe(CGSGesturePhase phase, ISSDirection direc
     }
     CGEventSetIntegerValueField(companion, kCGSEventTypeField, kCGSEventGesture);
 
-    if (globalTap) {
+    if (globalTap && !ownEventsCarryPid) {
         syntheticEventsToPassThrough += 2;
     }
     CGEventPost(kCGSessionEventTap, augmented);
@@ -685,7 +665,8 @@ static bool iss_post_dock_swipe(CGSGesturePhase phase, ISSDirection direction, d
 static bool iss_perform_switch_gesture(ISSDirection direction, double velocity) {
     // Send three gesture events--began, changed, and ended
     // If we only send two then mission control doesn't work.
-    lastGestureTime = CFAbsoluteTimeGetCurrent();
+    lastOwnGestureAt = iss_monotonic_seconds();
+    movedByOthers = false;
     return iss_post_dock_swipe(kCGSGesturePhaseBegan,   direction, velocity)
         && iss_post_dock_swipe(kCGSGesturePhaseChanged, direction, velocity)
         && iss_post_dock_swipe(kCGSGesturePhaseEnded,   direction, velocity);
@@ -741,10 +722,98 @@ bool iss_is_mission_control_detected_in_window_list(CFArrayRef windowList) {
     return layer18Count > 0 && layer20Count > layer18Count;
 }
 
-/// Returns true when App Exposé is active (1-2 layer-20 windows)
-/// This heuristic is empirical and may not work in all cases.
+// Values are fixed for the unit tests, which cannot see this type.
+typedef enum {
+    ISSOverlayNone = 0,
+    ISSOverlayMissionControl = 1,
+    ISSOverlayAppExpose = 2,
+} ISSOverlay;
+
+// Testable helper: the overlay a WindowManager accessibility identifier stands
+// for. Stage Manager lives in the same process, so anything else is ignored.
+ISSOverlay iss_overlay_for_identifier(CFStringRef identifier) {
+    if (CFStringHasPrefix(identifier, CFSTR("mc."))) return ISSOverlayMissionControl;
+    if (CFStringHasPrefix(identifier, CFSTR("appexpose."))) return ISSOverlayAppExpose;
+    return ISSOverlayNone;
+}
+
+// A system process and its accessibility element, looked up again if it restarts.
+typedef struct {
+    CFStringRef name;
+    pid_t pid;
+    AXUIElementRef element;
+} ISSSystemProcess;
+
+static ISSSystemProcess dockProcess = {CFSTR("Dock"), 0, NULL};
+static ISSSystemProcess windowManagerProcess = {CFSTR("WindowManager"), 0, NULL};
+
+static AXUIElementRef system_process_element(ISSSystemProcess *process) {
+    if (process->element && (kill(process->pid, 0) == 0 || errno == EPERM)) {
+        return process->element;
+    }
+    if (process->element) {
+        CFRelease(process->element);
+        process->element = NULL;
+    }
+
+    CFArrayRef windowList = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+    if (!windowList) return NULL;
+    for (CFIndex i = 0; i < CFArrayGetCount(windowList); i++) {
+        CFDictionaryRef window = (CFDictionaryRef)CFArrayGetValueAtIndex(windowList, i);
+        CFStringRef owner = (CFStringRef)CFDictionaryGetValue(window, kCGWindowOwnerName);
+        CFNumberRef ownerPid = (CFNumberRef)CFDictionaryGetValue(window, kCGWindowOwnerPID);
+        if (owner && ownerPid && CFEqual(owner, process->name)
+            && CFNumberGetValue(ownerPid, kCFNumberIntType, &process->pid)) {
+            process->element = AXUIElementCreateApplication(process->pid);
+            break;
+        }
+    }
+    CFRelease(windowList);
+    return process->element;
+}
+
+/** @brief Asks macOS 27's WindowManager which overlay it is showing.
+ *
+ * Mission Control and App Exposé moved there from the Dock, so the window
+ * layers counted above no longer match. WindowManager lists an accessibility
+ * element for exactly as long as one of them is open.
+ */
+static ISSOverlay overlay_from_window_manager(void) {
+    AXUIElementRef windowManager = system_process_element(&windowManagerProcess);
+    CFTypeRef children = NULL;
+    if (!windowManager
+        || AXUIElementCopyAttributeValue(windowManager, kAXChildrenAttribute, &children) != kAXErrorSuccess
+        || !children) {
+        return ISSOverlayNone;
+    }
+
+    ISSOverlay overlay = ISSOverlayNone;
+    if (CFGetTypeID(children) == CFArrayGetTypeID()) {
+        CFArrayRef elements = (CFArrayRef)children;
+        for (CFIndex i = 0; i < CFArrayGetCount(elements) && overlay == ISSOverlayNone; i++) {
+            CFTypeRef identifier = NULL;
+            AXUIElementRef element = (AXUIElementRef)CFArrayGetValueAtIndex(elements, i);
+            if (AXUIElementCopyAttributeValue(element, kAXIdentifierAttribute, &identifier) != kAXErrorSuccess
+                || !identifier) {
+                continue;
+            }
+            if (CFGetTypeID(identifier) == CFStringGetTypeID()) {
+                overlay = iss_overlay_for_identifier((CFStringRef)identifier);
+            }
+            CFRelease(identifier);
+        }
+    }
+    CFRelease(children);
+    return overlay;
+}
+
+/// Returns true when App Exposé is active. Before macOS 27 this counts window
+/// layers, which is empirical and may not work in all cases.
 bool iss_is_expose_active(void) {
     if (!overlayDetectionEnabled) return false;
+    if (iss_requires_event_augmentation()) {
+        return overlay_from_window_manager() == ISSOverlayAppExpose;
+    }
     CFArrayRef windowList = CGWindowListCopyWindowInfo(
         kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
     if (!windowList) return false;
@@ -753,16 +822,111 @@ bool iss_is_expose_active(void) {
     return result;
 }
 
-/// Returns true when Mission Control is active (3+ layer-20 windows)
-/// This heuristic is empirical and may not work in all cases.
+/// Returns true when Mission Control is active, with the same caveat.
 bool iss_is_mission_control_active(void) {
     if (!overlayDetectionEnabled) return false;
+    if (iss_requires_event_augmentation()) {
+        return overlay_from_window_manager() == ISSOverlayMissionControl;
+    }
     CFArrayRef windowList = CGWindowListCopyWindowInfo(
         kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
     if (!windowList) return false;
     bool result = iss_is_mission_control_detected_in_window_list(windowList);
     CFRelease(windowList);
     return result;
+}
+
+bool iss_is_overlay_open(void) {
+    if (iss_requires_event_augmentation()) {
+        return overlay_from_window_manager() != ISSOverlayNone;
+    }
+    CFArrayRef windowList = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+    if (!windowList) return false;
+    bool result = iss_is_expose_detected_in_window_list(windowList)
+        || iss_is_mission_control_detected_in_window_list(windowList);
+    CFRelease(windowList);
+    return result;
+}
+
+// Window-server notifications for individual windows. Private, and only needed
+// to learn when an overlay goes away, which nothing public announces.
+static const uint32_t kCGSNotifyWindowClosed = 804;
+typedef void (*CGSNotifyProc)(uint32_t type, void *data, size_t length, void *context, CGSConnectionID connection);
+typedef CGError (*CGSRegisterConnectionNotifyProcFn)(CGSConnectionID, CGSNotifyProc, uint32_t, void *);
+typedef CGError (*CGSRequestNotificationsForWindowsFn)(CGSConnectionID, const CGWindowID *, int);
+
+static void (*overlayClosedCallback)(void *) = NULL;
+static void *overlayClosedContext = NULL;
+
+static void overlay_window_closed(uint32_t type, void *data, size_t length,
+                                  void *context, CGSConnectionID connection) {
+    (void)type;
+    (void)data;
+    (void)length;
+    (void)context;
+    (void)connection;
+    // An overlay has several windows; the last one to go is the one that counts.
+    if (!overlayClosedCallback || iss_is_overlay_open()) return;
+    void (*callback)(void *) = overlayClosedCallback;
+    overlayClosedCallback = NULL;
+    callback(overlayClosedContext);
+}
+
+bool iss_notify_when_overlay_closes(void (*callback)(void *context), void *context) {
+    static CGSRequestNotificationsForWindowsFn requestNotifications = NULL;
+    static bool resolved = false;
+    if (&CGSMainConnectionID == NULL) return false;
+    if (!resolved) {
+        resolved = true;
+        CGSRegisterConnectionNotifyProcFn registerProc =
+            (CGSRegisterConnectionNotifyProcFn)dlsym(RTLD_DEFAULT, "SLSRegisterConnectionNotifyProc");
+        CGSRequestNotificationsForWindowsFn request =
+            (CGSRequestNotificationsForWindowsFn)dlsym(RTLD_DEFAULT, "SLSRequestNotificationsForWindows");
+        if (registerProc && request
+            && registerProc(CGSMainConnectionID(), overlay_window_closed,
+                            kCGSNotifyWindowClosed, NULL) == kCGErrorSuccess) {
+            requestNotifications = request;
+        }
+    }
+    if (!requestNotifications) return false;
+
+    // The overlay's windows are WindowManager's from macOS 27, the Dock's before.
+    ISSSystemProcess *process =
+        iss_requires_event_augmentation() ? &windowManagerProcess : &dockProcess;
+    if (!system_process_element(process)) return false;
+    CFArrayRef windowList = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+    if (!windowList) return false;
+    CGWindowID windows[32];
+    int count = 0;
+    for (CFIndex i = 0; i < CFArrayGetCount(windowList) && count < 32; i++) {
+        CFDictionaryRef window = (CFDictionaryRef)CFArrayGetValueAtIndex(windowList, i);
+        CFNumberRef ownerPid = (CFNumberRef)CFDictionaryGetValue(window, kCGWindowOwnerPID);
+        CFNumberRef layer = (CFNumberRef)CFDictionaryGetValue(window, kCGWindowLayer);
+        CFNumberRef number = (CFNumberRef)CFDictionaryGetValue(window, kCGWindowNumber);
+        int pid = 0, level = -1;
+        if (ownerPid && layer && number
+            && CFNumberGetValue(ownerPid, kCFNumberIntType, &pid) && pid == process->pid
+            && CFNumberGetValue(layer, kCFNumberIntType, &level) && level >= 0
+            && CFNumberGetValue(number, kCFNumberSInt32Type, &windows[count])) {
+            count++;
+        }
+    }
+    CFRelease(windowList);
+    if (count == 0 || requestNotifications(CGSMainConnectionID(), windows, count) != kCGErrorSuccess) {
+        return false;
+    }
+    overlayClosedCallback = callback;
+    overlayClosedContext = context;
+    return true;
+}
+
+void iss_sync_with_dock(void) {
+    AXUIElementRef dock = system_process_element(&dockProcess);
+    CFTypeRef role = NULL;
+    if (dock && AXUIElementCopyAttributeValue(dock, kAXRoleAttribute, &role) == kAXErrorSuccess && role) {
+        CFRelease(role);
+    }
 }
 
 void iss_set_overlay_detection_enabled(bool enabled) {
@@ -774,12 +938,26 @@ bool iss_init(void) {
         return true;
     }
 
+    // Accessibility calls block until the other process answers, and ours run on
+    // the main thread. A responsive one takes milliseconds; do not wait longer
+    // than this for a frozen one. Set on the system-wide element it applies to all.
+    AXUIElementRef systemWide = AXUIElementCreateSystemWide();
+    if (systemWide) {
+        AXUIElementSetMessagingTimeout(systemWide, 0.25f);
+        CFRelease(systemWide);
+    }
+
     if (!predictionsDict) {
         predictionsDict = CFDictionaryCreateMutable(NULL, 0, &kCFCopyStringDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     }
 
-    CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp)
-        | (1ULL << kCGSEventGesture) | (1ULL << kCGSEventDockControl);
+    // Creating a gesture-only tap is not guaranteed to fail without the
+    // permission the way a keyboard one does, so ask outright.
+    if (!AXIsProcessTrusted()) {
+        return false;
+    }
+
+    CGEventMask mask = (1ULL << kCGSEventGesture) | (1ULL << kCGSEventDockControl);
     globalTap = CGEventTapCreate(
         kCGSessionEventTap,
         kCGHeadInsertEventTap,
@@ -1115,6 +1293,13 @@ bool iss_window_id_for_ax_element(const void *element, uint32_t *outWindowId) {
     if (!element || !outWindowId || &_AXUIElementGetWindow == NULL) {
         return false;
     }
+    // The app announces a new window before it is on any space. It answers this
+    // only once it is done with that, so afterwards the window has its place.
+    CFTypeRef role = NULL;
+    if (AXUIElementCopyAttributeValue((AXUIElementRef)element, kAXRoleAttribute, &role) == kAXErrorSuccess && role) {
+        CFRelease(role);
+    }
+
     CGWindowID windowId = 0;
     if (_AXUIElementGetWindow((AXUIElementRef)element, &windowId) != kAXErrorSuccess || windowId == 0) {
         return false;
@@ -1197,6 +1382,34 @@ bool iss_get_space_index_for_window(uint32_t windowId, const ISSSpaceInfo *info,
     return false;
 }
 
+bool iss_is_full_screen_space_closing(pid_t pid) {
+    ISSSpaceInfo info;
+    if (pid <= 0 || !iss_get_space_info(&info) || !info.currentIsFullScreen) {
+        return false;
+    }
+
+    CFArrayRef windowList = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (!windowList) {
+        return false;
+    }
+    CFMutableArrayRef windows = iss_copy_layer0_windows_for_pid(windowList, pid);
+    CFRelease(windowList);
+    if (!windows) {
+        return true;
+    }
+    CFRelease(windows);
+    return false;
+}
+
+bool iss_is_switch_pending(void) {
+    ISSSpaceInfo info;
+    unsigned int predicted;
+    return iss_get_space_info(&info)
+        && get_prediction(info.displayID, &predicted)
+        && predicted != info.currentIndex;
+}
+
 bool iss_switch_to_window(uint32_t windowId) {
     ISSSpaceInfo info;
     if (!iss_get_space_info(&info)) {
@@ -1241,45 +1454,12 @@ void iss_set_gesture_speed(double speed) {
 
 void iss_reset_predictions(void) {
     // Space-change notifications fire for every intermediate hop of our own
-    // gestures; ignore them until the burst has settled.
-    if (gestures_in_flight()) return;
+    // gestures; ignore them until the burst has settled -- unless someone else
+    // has gestured since, in which case the prediction is what is wrong.
+    if (gestures_in_flight() && !movedByOthers) return;
     if (predictionsDict) {
         CFDictionaryRemoveAllValues(predictionsDict);
     }
-}
-
-bool iss_keystroke_is_latest_intent(double withinSeconds) {
-    if (lastKeyDownAt == 0.0) {
-        return false;
-    }
-    if (iss_monotonic_seconds() - lastKeyDownAt >= withinSeconds) {
-        return false;
-    }
-    // Recency alone is not intent: people type continuously, so a keystroke a
-    // second ago must not authorise following the churn from a gesture made
-    // since. The keystroke has to be the most recent cause, not merely a
-    // recent one.
-    if (lastNonHorizontalGestureAt > lastKeyDownAt) {
-        return false;
-    }
-    if (lastForeignDockControlAt > lastKeyDownAt) {
-        return false;
-    }
-    return true;
-}
-
-bool iss_recent_foreign_space_gesture(double withinSeconds) {
-    if (lastForeignDockControlAt == 0.0) {
-        return false;
-    }
-    return (iss_monotonic_seconds() - lastForeignDockControlAt) < withinSeconds;
-}
-
-bool iss_recent_mission_control_gesture(double withinSeconds) {
-    if (lastNonHorizontalGestureAt == 0.0) {
-        return false;
-    }
-    return (iss_monotonic_seconds() - lastNonHorizontalGestureAt) < withinSeconds;
 }
 
 void iss_set_switch_callback(ISSSwitchCallback callback) {

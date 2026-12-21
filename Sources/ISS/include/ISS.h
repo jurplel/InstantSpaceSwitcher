@@ -33,6 +33,7 @@ typedef struct {
     /** CGS space id (id64) for each index, in switching order. Entries beyond
      * ISS_MAX_SPACES are not recorded; spaceCount stays the true count. */
     uint64_t spaceIds[ISS_MAX_SPACES];
+    bool currentIsFullScreen;  /**< The active space belongs to a full-screen app */
 } ISSSpaceInfo;
 
 /**
@@ -129,6 +130,20 @@ bool iss_get_space_index_for_window(uint32_t windowId, const ISSSpaceInfo *info,
 bool iss_switch_to_window(uint32_t windowId);
 
 /**
+ * @brief Returns true while macOS is removing the full-screen space of an app.
+ *
+ * When a full-screen app quits, its space stays current for roughly a quarter
+ * of a second with nothing on it, and macOS then moves to a neighbour by
+ * itself. A switch posted in between is computed from a layout that is about to
+ * change and collides with that move.
+ *
+ * @param pid Process that was active on the space; it may have exited.
+ * @return true if the current space is a full-screen one and the process has no
+ *         windows left.
+ */
+bool iss_is_full_screen_space_closing(pid_t pid);
+
+/**
  * @brief Instantly switches to the space of an application's windows.
  *
  * Intended for following app activation (e.g. Cmd-Tab with the Dock's
@@ -171,45 +186,35 @@ void iss_reset_predictions(void);
 // MARK: - Public API
 
 /**
- * @brief Returns true when a keystroke is the most recent expression of intent.
+ * @brief Waits until the Dock has finished what it is doing right now.
  *
- * A keystroke is unambiguous user intent, unlike an app activation, which
- * macOS also emits as a side effect of its own space changes. Callers use it
- * to allow following that the timing-based suppressions would otherwise block
- * -- but only when no gesture or foreign space change has happened since, so
- * that continuous typing cannot authorise following unrelated churn.
- *
- * @param withinSeconds Look-back window.
- * @return true if a key was pressed within the window and nothing has
- *         superseded it.
+ * When the Dock changes space it activates an app there first and tells the
+ * window server about the new space a few milliseconds later, both within one
+ * turn of its main thread. In between, asking for the current space gives the
+ * old answer. The Dock only replies to this once that turn is over, so
+ * afterwards the answer is right.
  */
-bool iss_keystroke_is_latest_intent(double withinSeconds);
+void iss_sync_with_dock(void);
 
 /**
- * @brief Returns true when another process recently drove a space change.
- *
- * Third-party tools (e.g. Mac Mouse Fix) switch spaces by synthesizing
- * dock-control events. The space changes that result activate whichever app
- * they reveal, and following those activations cascades. Observed in the
- * event tap, so it does not depend on notification ordering.
- *
- * @param withinSeconds Look-back window.
- * @return true if such an event occurred within the window.
+ * @brief Returns true while one of our own switches is posted but not yet done.
  */
-bool iss_recent_foreign_space_gesture(double withinSeconds);
+bool iss_is_switch_pending(void);
 
 /**
- * @brief Returns true when a real non-horizontal gesture happened recently.
+ * @brief Returns true while Mission Control or App Exposé is open.
  *
- * Mission Control and App Exposé are opened with vertical swipes, which churn
- * app activation and window focus; callers that follow those signals should
- * stand down briefly afterwards. Observed directly by the event tap, so this
- * does not depend on the per-release window-layer overlay heuristics.
- *
- * @param withinSeconds Look-back window.
- * @return true if such a gesture occurred within the window.
+ * Unlike the iss_is_..._active() pair this ignores the overlay detection setting.
  */
-bool iss_recent_mission_control_gesture(double withinSeconds);
+bool iss_is_overlay_open(void);
+
+/**
+ * @brief Calls back once, on the main thread, when the open overlay has closed.
+ *
+ * @return false if there is no overlay or macOS cannot tell us; the callback is
+ *         not called then.
+ */
+bool iss_notify_when_overlay_closes(void (*callback)(void *context), void *context);
 
 /**
  * @brief Returns true when App Exposé is currently active.

@@ -14,6 +14,9 @@ private func iss_is_mission_control_detected_in_window_list(_ windowList: CFArra
 // on macOS Sequoia with two displays (1920x1080 primary, 1728x1117 secondary).
 // No UI automation or Accessibility permission required.
 
+@_silgen_name("iss_overlay_for_identifier")
+private func iss_overlay_for_identifier(_ identifier: CFString) -> UInt32
+
 final class OverlayDetectionTests: XCTestCase {
 
     // MARK: - Helpers
@@ -234,5 +237,15 @@ final class OverlayDetectionTests: XCTestCase {
         ]
         XCTAssertTrue(iss_is_expose_detected_in_window_list(list as CFArray), "should detect App Exposé on single display")
         XCTAssertFalse(iss_is_mission_control_detected_in_window_list(list as CFArray))
+    }
+
+    // MARK: - macOS 27: WindowManager's accessibility identifiers
+
+    func testOverlayIdentifiersFromWindowManager() {
+        XCTAssertEqual(iss_overlay_for_identifier("mc.display" as CFString), 1)
+        XCTAssertEqual(iss_overlay_for_identifier("appexpose.display" as CFString), 2)
+        // Stage Manager and anything unknown must not hold up following.
+        XCTAssertEqual(iss_overlay_for_identifier("stage.strip" as CFString), 0)
+        XCTAssertEqual(iss_overlay_for_identifier("" as CFString), 0)
     }
 }
