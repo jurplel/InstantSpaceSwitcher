@@ -95,10 +95,10 @@ struct HotkeyCombination: Codable, Equatable {
   )
 
   static let defaultLastSpace = HotkeyCombination(
-    keyCode: UInt32(kVK_ANSI_KeypadPlus),
+    keyCode: UInt32(kVK_Return),
     modifiers: HotkeyCombination.defaultModifierMask,
     displayKey: "↩",
-    keyEquivalent: "-" 
+    keyEquivalent: String(Character(UnicodeScalar(NSCarriageReturnCharacter)!))
   )
 
   static func defaultForSpace(_ number: Int) -> HotkeyCombination {

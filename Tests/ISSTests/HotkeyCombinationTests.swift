@@ -162,4 +162,26 @@ final class HotkeyCombinationTests: XCTestCase {
         XCTAssertEqual(loadedStore.combination(for: .space16), combination)
         defaults.removePersistentDomain(forName: suiteName)
     }
+
+    func testLastSpaceDefaultUsesTheReturnKeyItDisplays() {
+        XCTAssertEqual(HotkeyCombination.defaultLastSpace.keyCode, UInt32(kVK_Return))
+        XCTAssertEqual(HotkeyCombination.defaultLastSpace.displayKey, "↩")
+    }
+
+    /// Everything that can use Carbon must, or it dies under Secure Input.
+    func testOnlySideSensitiveOptionShortcutsUseTheEventTap() {
+        func combination(_ modifiers: Int, _ kind: OptionKeyKind = .any) -> HotkeyCombination {
+            HotkeyCombination(
+                keyCode: UInt32(kVK_LeftArrow), modifiers: UInt32(modifiers),
+                displayKey: "←", keyEquivalent: "", optionKeyKind: kind)
+        }
+
+        XCTAssertFalse(HotKeyManager.needsEventTap(combination(controlKey)))
+        XCTAssertFalse(HotKeyManager.needsEventTap(combination(cmdKey | shiftKey)))
+        XCTAssertFalse(HotKeyManager.needsEventTap(.defaultLeft))
+        XCTAssertFalse(HotKeyManager.needsEventTap(.defaultForSpace(16)))
+        XCTAssertTrue(HotKeyManager.needsEventTap(combination(optionKey)))
+        XCTAssertTrue(HotKeyManager.needsEventTap(combination(optionKey | shiftKey)))
+        XCTAssertTrue(HotKeyManager.needsEventTap(combination(controlKey | optionKey, .right)))
+    }
 }
