@@ -202,8 +202,9 @@ void iss_sync_with_dock(void);
 bool iss_is_switch_pending(void);
 
 /**
- * @brief Returns true while Mission Control or App Exposé is open.
+ * @brief Returns true while Mission Control or App Exposé is open or closing.
  *
+ * macOS drops swipes until the closing animation is over.
  * Unlike the iss_is_..._active() pair this ignores the overlay detection setting.
  */
 bool iss_is_overlay_open(void);

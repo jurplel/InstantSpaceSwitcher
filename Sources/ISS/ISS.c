@@ -836,9 +836,38 @@ bool iss_is_mission_control_active(void) {
     return result;
 }
 
+// Testable helper: whether macOS 27's WindowManager still has an overlay on screen.
+//
+// Its accessibility element goes away when the closing animation starts, but
+// swipes are dropped until the animation ends, about half a second later. What
+// lasts exactly that long are the backdrop of Mission Control and App Exposé
+// and Mission Control's bar of spaces. Other windows of an overlay close early.
+bool iss_overlay_windows_in_window_list(CFArrayRef windowList) {
+    const int backdropLayer = 19;
+    const int spacesBarLayer = 14;
+    for (CFIndex i = 0; i < CFArrayGetCount(windowList); i++) {
+        CFDictionaryRef window = (CFDictionaryRef)CFArrayGetValueAtIndex(windowList, i);
+        CFStringRef owner = (CFStringRef)CFDictionaryGetValue(window, kCGWindowOwnerName);
+        CFNumberRef layer = (CFNumberRef)CFDictionaryGetValue(window, kCGWindowLayer);
+        int level = 0;
+        if (owner && CFEqual(owner, CFSTR("WindowManager"))
+            && layer && CFNumberGetValue(layer, kCFNumberIntType, &level)
+            && (level == backdropLayer || level == spacesBarLayer)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool iss_is_overlay_open(void) {
     if (iss_requires_event_augmentation()) {
-        return overlay_from_window_manager() != ISSOverlayNone;
+        if (overlay_from_window_manager() != ISSOverlayNone) return true;
+        CFArrayRef onScreen = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+        if (!onScreen) return false;
+        bool closing = iss_overlay_windows_in_window_list(onScreen);
+        CFRelease(onScreen);
+        return closing;
     }
     CFArrayRef windowList = CGWindowListCopyWindowInfo(
         kCGWindowListOptionOnScreenOnly, kCGNullWindowID);

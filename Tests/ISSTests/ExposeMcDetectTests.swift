@@ -14,6 +14,9 @@ private func iss_is_mission_control_detected_in_window_list(_ windowList: CFArra
 // on macOS Sequoia with two displays (1920x1080 primary, 1728x1117 secondary).
 // No UI automation or Accessibility permission required.
 
+@_silgen_name("iss_overlay_windows_in_window_list")
+private func iss_overlay_windows_in_window_list(_ windowList: CFArray) -> Bool
+
 @_silgen_name("iss_overlay_for_identifier")
 private func iss_overlay_for_identifier(_ identifier: CFString) -> UInt32
 
@@ -247,5 +250,21 @@ final class OverlayDetectionTests: XCTestCase {
         // Stage Manager and anything unknown must not hold up following.
         XCTAssertEqual(iss_overlay_for_identifier("stage.strip" as CFString), 0)
         XCTAssertEqual(iss_overlay_for_identifier("" as CFString), 0)
+    }
+
+    func testOverlayCountsAsOpenUntilItsLastWindowIsGone() {
+        func list(_ windows: [(String, Int)]) -> CFArray {
+            windows.map {
+                [kCGWindowOwnerName as String: $0.0, kCGWindowLayer as String: $0.1] as [String: Any]
+            } as CFArray
+        }
+        // Open, then the closing animation as recorded on macOS 27.3.1.
+        XCTAssertTrue(iss_overlay_windows_in_window_list(
+            list([("WindowManager", 19), ("WindowManager", 14), ("WindowManager", 2), ("WindowManager", 0)])))
+        XCTAssertTrue(iss_overlay_windows_in_window_list(list([("WindowManager", 14)])))
+        XCTAssertFalse(iss_overlay_windows_in_window_list(list([])))
+        // Leftovers and other apps' windows must not hold up following.
+        XCTAssertFalse(iss_overlay_windows_in_window_list(
+            list([("WindowManager", 0), ("Dock", 19), ("Xcode", 14)])))
     }
 }
