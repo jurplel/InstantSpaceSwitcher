@@ -99,7 +99,12 @@ echo "Injecting git SHA: ${GIT_SHA}"
 
 echo ""
 echo "Signing (ad-hoc)..."
-codesign --force --deep --sign - "${APP_BUNDLE}"
+CODESIGN_ARGS=(--force --deep --sign -)
+# Hardened runtime blocks code injection, but also debuggers, so skip it for debug builds
+if [[ "${BUILD_CONFIG}" == "release" ]]; then
+  CODESIGN_ARGS+=(--options runtime)
+fi
+codesign "${CODESIGN_ARGS[@]}" "${APP_BUNDLE}"
 
 echo ""
 echo "App bundled at $(pwd)/${APP_BUNDLE} (${BUILD_CONFIG})"
