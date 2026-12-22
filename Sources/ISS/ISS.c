@@ -92,6 +92,10 @@ static double gestureSpeed = 2000.0;
 // user on a trackpad we do not intercept. Our prediction no longer holds then.
 static bool movedByOthers = false;
 
+// Goes up each time the user switches space, by shortcut or by swipe. Switches
+// that follow an app, and those macOS makes itself, do not count.
+static unsigned long userSwitchCount = 0;
+
 static ISSSwitchCallback switchCallback = NULL;
 
 // Predictions dictionary: DisplayID (CFStringRef) -> Index (CFNumberRef)
@@ -156,7 +160,7 @@ static bool extract_space_info_from_display(CFDictionaryRef displayDict,
                                             bool hasActiveSpace,
                                             ISSSpaceInfo *outInfo);
 static bool load_space_info_for_display(ISSSpaceInfo *info, bool useCursorDisplay);
-static bool iss_perform_switch_gesture(ISSDirection direction, double velocity);
+static bool iss_perform_switch_gesture(const char *displayID, ISSDirection direction, double velocity);
 static bool iss_switch_with_info(const ISSSpaceInfo *info, ISSDirection direction);
 static bool iss_should_block_switch(const ISSSpaceInfo *info, ISSDirection direction);
 static bool iss_switch_to_index_with_info(const ISSSpaceInfo *info, unsigned int targetIndex);
@@ -169,9 +173,10 @@ static ISSDirection iss_direction_from_gesture_value(double value) {
 // Perform a swipe-override switch: get space info, compute target, switch,
 // and notify the handler with the target index.
 static void swipe_override_switch(ISSDirection dir) {
+    userSwitchCount++;
     ISSSpaceInfo info;
     if (!iss_get_space_info(&info)) {
-        iss_perform_switch_gesture(dir, gestureSpeed);
+        iss_perform_switch_gesture(NULL, dir, gestureSpeed);
         return;
     }
 
@@ -181,7 +186,7 @@ static void swipe_override_switch(ISSDirection dir) {
 
     if (iss_switch_with_info(&info, dir)) {
         set_prediction(info.displayID, target);
-        if (switchCallback) { switchCallback(target); }
+        if (switchCallback) { switchCallback(target, info.displayID); }
     }
 }
 
@@ -212,10 +217,17 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
         syntheticEventsToPassThrough = 0;
         return event;
     }
+    const bool isDockSwipe = eventType == kCGSEventDockControl
+        && CGEventGetIntegerValueField(event, kCGEventGestureHIDType) == kIOHIDEventTypeDockSwipe;
+    const bool isHorizontal =
+        CGEventGetIntegerValueField(event, kCGEventGestureSwipeMotion) == kCGGestureMotionHorizontal;
+    const bool startsSwitch = isDockSwipe && isHorizontal
+        && CGEventGetIntegerValueField(event, kCGEventGesturePhase) == kCGSGesturePhaseBegan;
     if (sourcePid != 0) {
         if (eventType == kCGSEventDockControl) {
             movedByOthers = true;
         }
+        if (startsSwitch) userSwitchCount++;
         return event;
     }
 
@@ -229,15 +241,14 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
         return event;
     }
 
-    const bool isDockSwipe =
-        CGEventGetIntegerValueField(event, kCGEventGestureHIDType) == kIOHIDEventTypeDockSwipe;
-    const bool isHorizontal =
-        CGEventGetIntegerValueField(event, kCGEventGestureSwipeMotion) == kCGGestureMotionHorizontal;
     if (isDockSwipe && (!swipeOverrideEnabled || !isHorizontal)) {
         movedByOthers = true;
     }
 
-    if (!swipeOverrideEnabled) return event;
+    if (!swipeOverrideEnabled) {
+        if (startsSwitch) userSwitchCount++;
+        return event;
+    }
 
     if (eventType == kCGSEventDockControl) {
         uint32_t hidType =
@@ -330,7 +341,6 @@ static bool extract_space_info_from_display(CFDictionaryRef displayDict,
 
     memset(outInfo->displayID, 0, sizeof(outInfo->displayID));
     memset(outInfo->spaceIds, 0, sizeof(outInfo->spaceIds));
-    outInfo->currentIsFullScreen = false;
     CFStringRef identifier = (CFStringRef)CFDictionaryGetValue(displayDict, CFSTR("Display Identifier"));
     if (identifier && CFGetTypeID(identifier) == CFStringGetTypeID()) {
         CFStringGetCString(identifier, outInfo->displayID, sizeof(outInfo->displayID), kCFStringEncodingUTF8);
@@ -349,12 +359,6 @@ static bool extract_space_info_from_display(CFDictionaryRef displayDict,
         CFNumberRef currentSpaceID = (CFNumberRef)CFDictionaryGetValue(currentSpaceDict, CFSTR("id64"));
         if (currentSpaceID && CFGetTypeID(currentSpaceID) == CFNumberGetTypeID()) {
             CFNumberGetValue(currentSpaceID, kCFNumberSInt64Type, &displayActiveSpace);
-        }
-        CFNumberRef spaceType = (CFNumberRef)CFDictionaryGetValue(currentSpaceDict, CFSTR("type"));
-        int type = 0;
-        if (spaceType && CFGetTypeID(spaceType) == CFNumberGetTypeID()
-            && CFNumberGetValue(spaceType, kCFNumberIntType, &type)) {
-            outInfo->currentIsFullScreen = type == kCGSSpaceTypeFullScreen;
         }
     }
     
@@ -509,6 +513,67 @@ static bool load_space_info_for_display(ISSSpaceInfo *info, bool useCursorDispla
     return success;
 }
 
+unsigned int iss_get_all_space_info(ISSSpaceInfo *infos, unsigned int capacity) {
+    if (!infos || !cgs_symbols_available()) return 0;
+    CFArrayRef displays = CGSCopyManagedDisplaySpaces(CGSMainConnectionID(), NULL);
+    if (!displays) return 0;
+
+    unsigned int count = 0;
+    for (CFIndex i = 0; i < CFArrayGetCount(displays) && count < capacity; i++) {
+        CFTypeRef display = CFArrayGetValueAtIndex(displays, i);
+        if (display && CFGetTypeID(display) == CFDictionaryGetTypeID()
+            && extract_space_info_from_display((CFDictionaryRef)display, 0, false, &infos[count])) {
+            count++;
+        }
+    }
+    CFRelease(displays);
+    return count;
+}
+
+static const size_t kDisplayUUIDLength = 36;
+
+CGDirectDisplayID iss_display_for_id(const char *displayID) {
+    // With "Displays have separate Spaces" off the one entry is called "Main",
+    // which stands for all of them.
+    if (!displayID || strlen(displayID) != kDisplayUUIDLength) return kCGNullDirectDisplay;
+    CFStringRef string = CFStringCreateWithCString(NULL, displayID, kCFStringEncodingUTF8);
+    if (!string) return kCGNullDirectDisplay;
+    CFUUIDRef uuid = CFUUIDCreateFromString(NULL, string);
+    CFRelease(string);
+    if (!uuid) return kCGNullDirectDisplay;
+    CGDirectDisplayID display = CGDisplayGetDisplayIDFromUUID(uuid);
+    CFRelease(uuid);
+    // A display that is not connected gets a made-up id.
+    return CGDisplayIsOnline(display) ? display : kCGNullDirectDisplay;
+}
+
+/** @brief Aims a swipe at a display the pointer is not on.
+ *
+ * The Dock switches the display a swipe event is located on, which normally is
+ * where the pointer is. Placing the event on another display switches that one
+ * and leaves the pointer alone.
+ *
+ * @param outNeeded Whether the event has to be moved to outPoint.
+ * @return false if the display is gone; a swipe would switch some other one.
+ */
+static bool aim_for_display(const char *displayID, CGPoint *outPoint, bool *outNeeded) {
+    *outNeeded = false;
+    // No display in particular, or all of them ("Main").
+    if (!displayID || strlen(displayID) != kDisplayUUIDLength) return true;
+
+    CGDirectDisplayID display = iss_display_for_id(displayID);
+    if (display == kCGNullDirectDisplay) return false;
+    CGEventRef event = CGEventCreate(NULL);
+    if (!event) return false;
+    CGPoint pointer = CGEventGetLocation(event);
+    CFRelease(event);
+
+    CGRect bounds = CGDisplayBounds(display);
+    *outNeeded = !CGRectContainsPoint(bounds, pointer);
+    *outPoint = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
+    return true;
+}
+
 static bool iss_should_block_switch(const ISSSpaceInfo *info, ISSDirection direction) {
     if (!info) {
         return false;
@@ -585,13 +650,14 @@ static double iss_modern_swipe_sign(ISSDirection direction) {
 }
 
 static bool iss_post_modern_dock_swipe(CGSGesturePhase phase, ISSDirection direction,
-                                       double velocity) {
+                                       double velocity, const CGPoint *aim) {
     const double sign = iss_modern_swipe_sign(direction);
 
     CGEventRef ev = CGEventCreate(NULL);
     if (!ev) {
         return false;
     }
+    if (aim) CGEventSetLocation(ev, *aim);
     CGEventSetIntegerValueField(ev, kCGSEventTypeField, kCGSEventDockControl);
     CGEventSetIntegerValueField(ev, kCGEventGestureHIDType, kIOHIDEventTypeDockSwipe);
     CGEventSetIntegerValueField(ev, kCGEventGesturePhase, phase);
@@ -634,9 +700,10 @@ static bool iss_post_modern_dock_swipe(CGSGesturePhase phase, ISSDirection direc
     return true;
 }
 
-static bool iss_post_dock_swipe(CGSGesturePhase phase, ISSDirection direction, double velocity) {
+static bool iss_post_dock_swipe(CGSGesturePhase phase, ISSDirection direction, double velocity,
+                                const CGPoint *aim) {
     if (iss_requires_event_augmentation()) {
-        return iss_post_modern_dock_swipe(phase, direction, velocity);
+        return iss_post_modern_dock_swipe(phase, direction, velocity, aim);
     }
 
     const bool isRight = (direction == ISSDirectionRight);
@@ -649,6 +716,7 @@ static bool iss_post_dock_swipe(CGSGesturePhase phase, ISSDirection direction, d
     if (!ev) {
         return false;
     }
+    if (aim) CGEventSetLocation(ev, *aim);
     CGEventSetIntegerValueField(ev, kCGSEventTypeField, kCGSEventDockControl);
     CGEventSetIntegerValueField(ev, kCGEventGestureHIDType, kIOHIDEventTypeDockSwipe);
     CGEventSetIntegerValueField(ev, kCGEventGesturePhase, phase);
@@ -662,14 +730,20 @@ static bool iss_post_dock_swipe(CGSGesturePhase phase, ISSDirection direction, d
     return true;
 }
 
-static bool iss_perform_switch_gesture(ISSDirection direction, double velocity) {
+// Swipes on the given display, or where the pointer is if that is NULL.
+static bool iss_perform_switch_gesture(const char *displayID, ISSDirection direction, double velocity) {
+    CGPoint point;
+    bool needsAim;
+    if (!aim_for_display(displayID, &point, &needsAim)) return false;
+    const CGPoint *aim = needsAim ? &point : NULL;
+
     // Send three gesture events--began, changed, and ended
     // If we only send two then mission control doesn't work.
     lastOwnGestureAt = iss_monotonic_seconds();
     movedByOthers = false;
-    return iss_post_dock_swipe(kCGSGesturePhaseBegan,   direction, velocity)
-        && iss_post_dock_swipe(kCGSGesturePhaseChanged, direction, velocity)
-        && iss_post_dock_swipe(kCGSGesturePhaseEnded,   direction, velocity);
+    return iss_post_dock_swipe(kCGSGesturePhaseBegan,   direction, velocity, aim)
+        && iss_post_dock_swipe(kCGSGesturePhaseChanged, direction, velocity, aim)
+        && iss_post_dock_swipe(kCGSGesturePhaseEnded,   direction, velocity, aim);
 }
 
 /** @brief Walks a CGWindowListCopyWindowInfo result
@@ -836,12 +910,17 @@ bool iss_is_mission_control_active(void) {
     return result;
 }
 
-// Testable helper: whether macOS 27's WindowManager still has an overlay on screen.
+// Testable helper: the windows that exist for exactly as long as macOS 27's
+// WindowManager is opening, showing or closing an overlay.
 //
-// Its accessibility element goes away when the closing animation starts, but
-// swipes are dropped until the animation ends, about half a second later. What
-// lasts exactly that long are the backdrop of Mission Control and App Exposé
-// and Mission Control's bar of spaces. Other windows of an overlay close early.
+// The accessibility element goes away when the closing animation starts, but
+// swipes are dropped until it ends, about half a second later. What lasts that
+// long are the backdrop of Mission Control and App Exposé and Mission Control's
+// bar of spaces. Other windows of an overlay close early.
+//
+// The list must include windows that are off screen. Opened from a full-screen
+// Space, Mission Control closes in two steps: it first returns to that Space,
+// which hides the backdrop with the desktop it is on, and only then finishes.
 bool iss_overlay_windows_in_window_list(CFArrayRef windowList) {
     const int backdropLayer = 19;
     const int spacesBarLayer = 14;
@@ -862,12 +941,11 @@ bool iss_overlay_windows_in_window_list(CFArrayRef windowList) {
 bool iss_is_overlay_open(void) {
     if (iss_requires_event_augmentation()) {
         if (overlay_from_window_manager() != ISSOverlayNone) return true;
-        CFArrayRef onScreen = CGWindowListCopyWindowInfo(
-            kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
-        if (!onScreen) return false;
-        bool closing = iss_overlay_windows_in_window_list(onScreen);
-        CFRelease(onScreen);
-        return closing;
+        CFArrayRef all = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+        if (!all) return false;
+        bool result = iss_overlay_windows_in_window_list(all);
+        CFRelease(all);
+        return result;
     }
     CFArrayRef windowList = CGWindowListCopyWindowInfo(
         kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
@@ -888,6 +966,8 @@ typedef CGError (*CGSRequestNotificationsForWindowsFn)(CGSConnectionID, const CG
 static void (*overlayClosedCallback)(void *) = NULL;
 static void *overlayClosedContext = NULL;
 
+static bool request_overlay_window_notifications(void);
+
 static void overlay_window_closed(uint32_t type, void *data, size_t length,
                                   void *context, CGSConnectionID connection) {
     (void)type;
@@ -895,14 +975,17 @@ static void overlay_window_closed(uint32_t type, void *data, size_t length,
     (void)length;
     (void)context;
     (void)connection;
+    if (!overlayClosedCallback) return;
     // An overlay has several windows; the last one to go is the one that counts.
-    if (!overlayClosedCallback || iss_is_overlay_open()) return;
+    // Some may have been added since the previous request.
+    if (iss_is_overlay_open() && request_overlay_window_notifications()) return;
     void (*callback)(void *) = overlayClosedCallback;
     overlayClosedCallback = NULL;
     callback(overlayClosedContext);
 }
 
-bool iss_notify_when_overlay_closes(void (*callback)(void *context), void *context) {
+// Asks for a notification when any window the overlay has now is closed.
+static bool request_overlay_window_notifications(void) {
     static CGSRequestNotificationsForWindowsFn requestNotifications = NULL;
     static bool resolved = false;
     if (&CGSMainConnectionID == NULL) return false;
@@ -921,14 +1004,17 @@ bool iss_notify_when_overlay_closes(void (*callback)(void *context), void *conte
     if (!requestNotifications) return false;
 
     // The overlay's windows are WindowManager's from macOS 27, the Dock's before.
-    ISSSystemProcess *process =
-        iss_requires_event_augmentation() ? &windowManagerProcess : &dockProcess;
+    // The Dock also has windows of its own, but those are off screen.
+    bool windowManager = iss_requires_event_augmentation();
+    ISSSystemProcess *process = windowManager ? &windowManagerProcess : &dockProcess;
     if (!system_process_element(process)) return false;
-    CFArrayRef windowList = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+    CFArrayRef windowList = CGWindowListCopyWindowInfo(
+        windowManager ? kCGWindowListOptionAll : kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
     if (!windowList) return false;
-    CGWindowID windows[32];
+    CGWindowID windows[64];
+    const int capacity = sizeof(windows) / sizeof(windows[0]);
     int count = 0;
-    for (CFIndex i = 0; i < CFArrayGetCount(windowList) && count < 32; i++) {
+    for (CFIndex i = 0; i < CFArrayGetCount(windowList) && count < capacity; i++) {
         CFDictionaryRef window = (CFDictionaryRef)CFArrayGetValueAtIndex(windowList, i);
         CFNumberRef ownerPid = (CFNumberRef)CFDictionaryGetValue(window, kCGWindowOwnerPID);
         CFNumberRef layer = (CFNumberRef)CFDictionaryGetValue(window, kCGWindowLayer);
@@ -942,9 +1028,12 @@ bool iss_notify_when_overlay_closes(void (*callback)(void *context), void *conte
         }
     }
     CFRelease(windowList);
-    if (count == 0 || requestNotifications(CGSMainConnectionID(), windows, count) != kCGErrorSuccess) {
-        return false;
-    }
+    return count > 0
+        && requestNotifications(CGSMainConnectionID(), windows, count) == kCGErrorSuccess;
+}
+
+bool iss_notify_when_overlay_closes(void (*callback)(void *context), void *context) {
+    if (!request_overlay_window_notifications()) return false;
     overlayClosedCallback = callback;
     overlayClosedContext = context;
     return true;
@@ -1062,14 +1151,19 @@ static bool iss_switch_with_info(const ISSSpaceInfo *info, ISSDirection directio
     if (iss_should_block_switch(info, direction)) {
         return false;
     }
-    if (!iss_perform_switch_gesture(direction, gestureSpeed)) {
+    if (!iss_perform_switch_gesture(info->displayID, direction, gestureSpeed)) {
         return false;
     }
 
     return true;
 }
 
+unsigned long iss_user_switch_count(void) {
+    return userSwitchCount;
+}
+
 bool iss_switch(ISSDirection direction) {
+    userSwitchCount++;
     ISSSpaceInfo info;
     if (iss_get_space_info(&info)) {
         unsigned int predicted;
@@ -1080,11 +1174,11 @@ bool iss_switch(ISSDirection direction) {
             return false;
         }
         set_prediction(info.displayID, target);
-        if (switchCallback) { switchCallback(target); }
+        if (switchCallback) { switchCallback(target, info.displayID); }
         return true;
     }
 
-    return iss_perform_switch_gesture(direction, gestureSpeed);
+    return iss_perform_switch_gesture(NULL, direction, gestureSpeed);
 }
 
 // Switch to targetIndex using an already-loaded snapshot, so callers can use
@@ -1111,17 +1205,18 @@ static bool iss_switch_to_index_with_info(const ISSSpaceInfo *info, unsigned int
     double velocity = gestureSpeed * steps;
 
     for (unsigned int i = 0; i < steps; i++) {
-        if (!iss_perform_switch_gesture(direction, velocity)) {
+        if (!iss_perform_switch_gesture(info->displayID, direction, velocity)) {
             return false;
         }
     }
 
     set_prediction(info->displayID, targetIndex);
-    if (switchCallback) { switchCallback(targetIndex); }
+    if (switchCallback) { switchCallback(targetIndex, info->displayID); }
     return !outOfBounds;
 }
 
 bool iss_switch_to_index(unsigned int targetIndex) {
+    userSwitchCount++;
     ISSSpaceInfo info;
     if (!iss_get_space_info(&info)) {
         return false;
@@ -1214,108 +1309,111 @@ bool iss_space_index_for_id(const uint64_t *spaceIds, unsigned int spaceCount,
     return false;
 }
 
-bool iss_get_space_index_for_app(pid_t pid, const ISSSpaceInfo *info, unsigned int *outIndex) {
-    if (!info || !outIndex || info->spaceCount == 0) {
-        return false;
+// The space a display shows once our own switches on it are done. During rapid
+// bursts the snapshot lags behind them, while the prediction does not.
+static uint64_t effective_current_space(const ISSSpaceInfo *info, unsigned int *outIndex) {
+    unsigned int index;
+    if (!get_prediction(info->displayID, &index) || index >= info->spaceCount) {
+        index = info->currentIndex;
     }
+    *outIndex = index;
+    return index < ISS_MAX_SPACES ? info->spaceIds[index] : 0;
+}
+
+/** @brief Finds the display and index of the first of a window's spaces.
+ *
+ * @param currentCounts Whether a current space qualifies. If so it wins over
+ *                      any other, so that nothing moves for what is in view.
+ */
+static bool find_space_of_window(CGWindowID windowId, const ISSSpaceInfo *displays,
+                                 unsigned int displayCount, bool currentCounts,
+                                 unsigned int *outDisplay, unsigned int *outIndex, bool *outIsCurrent) {
+    CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt32Type, &windowId);
+    if (!number) return false;
+    CFArrayRef oneWindow = CFArrayCreate(NULL, (const void **)&number, 1, &kCFTypeArrayCallBacks);
+    CFRelease(number);
+    if (!oneWindow) return false;
+    // Queried per window: a batched call returns an unattributed union of
+    // spaces, losing which window lives where.
+    CFArrayRef spaces = CGSCopySpacesForWindows(CGSMainConnectionID(), kISSSpacesMaskAll, oneWindow);
+    CFRelease(oneWindow);
+    if (!spaces) return false;
+
+    bool found = false;
+    *outIsCurrent = false;
+    for (CFIndex j = 0; j < CFArrayGetCount(spaces) && !*outIsCurrent; j++) {
+        CFNumberRef idNumber = (CFNumberRef)CFArrayGetValueAtIndex(spaces, j);
+        int64_t rawId = 0;
+        if (!idNumber || CFGetTypeID(idNumber) != CFNumberGetTypeID()
+            || !CFNumberGetValue(idNumber, kCFNumberSInt64Type, &rawId) || rawId == 0) {
+            continue;
+        }
+        for (unsigned int d = 0; d < displayCount; d++) {
+            unsigned int index, current;
+            if (!iss_space_index_for_id(displays[d].spaceIds, displays[d].spaceCount, (uint64_t)rawId, &index)) {
+                continue;
+            }
+            const bool isCurrent = effective_current_space(&displays[d], &current) == (uint64_t)rawId;
+            if (isCurrent && !currentCounts) break;
+            if (isCurrent || !found) {
+                *outDisplay = d;
+                *outIndex = index;
+                *outIsCurrent = isCurrent;
+                found = true;
+            }
+            break;
+        }
+    }
+    CFRelease(spaces);
+    return found;
+}
+
+static bool window_lookup_available(void) {
     // Local availability check only -- cgs_symbols_available() gates every
     // existing switch path and must not grow this feature's dependency.
-    if (&CGSCopySpacesForWindows == NULL || !cgs_symbols_available()) {
-        return false;
-    }
-    CGSConnectionID connection = CGSMainConnectionID();
-    if (connection == 0) {
-        return false;
-    }
+    return &CGSCopySpacesForWindows != NULL && cgs_symbols_available() && CGSMainConnectionID() != 0;
+}
 
-    // Compare against where we *will* be, not where CGS last settled: during
-    // rapid switch bursts the snapshot's currentIndex lags behind our own
-    // synthetic gestures, while the predictions cache is authoritative.
-    unsigned int predicted;
-    unsigned int effectiveCurrent =
-        get_prediction(info->displayID, &predicted) ? predicted : info->currentIndex;
-    if (effectiveCurrent >= info->spaceCount) {
-        effectiveCurrent = info->currentIndex;
-    }
-    uint64_t currentSpaceId =
-        effectiveCurrent < ISS_MAX_SPACES ? info->spaceIds[effectiveCurrent] : 0;
-
+static bool find_space_of_app(pid_t pid, const ISSSpaceInfo *displays, unsigned int displayCount,
+                              unsigned int *outDisplay, unsigned int *outIndex) {
+    if (!window_lookup_available()) return false;
     CFArrayRef windowList = CGWindowListCopyWindowInfo(
         kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
-    if (!windowList) {
-        return false;
-    }
+    if (!windowList) return false;
     CFMutableArrayRef windows = iss_copy_layer0_windows_for_pid(windowList, pid);
     CFRelease(windowList);
-    if (!windows) {
-        return false;
-    }
+    if (!windows) return false;
 
-    bool onCurrentSpace = false;
-    bool haveCandidate = false;
-    unsigned int candidateIndex = 0;
-
-    CFIndex windowCount = CFArrayGetCount(windows);
-    for (CFIndex i = 0; i < windowCount && !onCurrentSpace; i++) {
+    bool found = false;
+    bool isCurrent = false;
+    for (CFIndex i = 0; i < CFArrayGetCount(windows) && !isCurrent; i++) {
         CFDictionaryRef window = (CFDictionaryRef)CFArrayGetValueAtIndex(windows, i);
-        CFNumberRef windowNumber = (CFNumberRef)CFDictionaryGetValue(window, kCGWindowNumber);
-        bool onscreen =
+        CGWindowID windowId = 0;
+        CFNumberGetValue((CFNumberRef)CFDictionaryGetValue(window, kCGWindowNumber),
+                         kCFNumberSInt32Type, &windowId);
+        // Only a *visible* window makes the app reachable on a current space.
+        // Apps park invisible utility windows on the desktop space (Chrome
+        // keeps a small offscreen one), and a hidden or minimized window will
+        // not be revealed by activation either -- none of those should
+        // suppress the switch to where the app's real windows live.
+        const bool onscreen =
             CFDictionaryGetValue(window, kCGWindowIsOnscreen) == kCFBooleanTrue;
-
-        CFArrayRef oneWindow = CFArrayCreate(NULL, (const void **)&windowNumber, 1, &kCFTypeArrayCallBacks);
-        if (!oneWindow) {
-            continue;
+        unsigned int display, index;
+        if (find_space_of_window(windowId, displays, displayCount, onscreen, &display, &index, &isCurrent)
+            && (isCurrent || !found)) {
+            *outDisplay = display;
+            *outIndex = index;
+            found = true;
         }
-        // Queried per window: a batched call returns an unattributed union of
-        // spaces, losing which window lives where.
-        CFArrayRef spaces = CGSCopySpacesForWindows(connection, kISSSpacesMaskAll, oneWindow);
-        CFRelease(oneWindow);
-        if (!spaces) {
-            continue;
-        }
-
-        CFIndex spaceEntryCount = CFArrayGetCount(spaces);
-        for (CFIndex j = 0; j < spaceEntryCount; j++) {
-            CFNumberRef idNumber = (CFNumberRef)CFArrayGetValueAtIndex(spaces, j);
-            int64_t rawId = 0;
-            if (!idNumber || CFGetTypeID(idNumber) != CFNumberGetTypeID()
-                || !CFNumberGetValue(idNumber, kCFNumberSInt64Type, &rawId) || rawId == 0) {
-                continue;
-            }
-            uint64_t spaceId = (uint64_t)rawId;
-
-            if (currentSpaceId != 0 && spaceId == currentSpaceId) {
-                // Only a *visible* window makes the app reachable on the
-                // current space. Apps park invisible utility windows on the
-                // desktop space (Chrome keeps a small offscreen one), and a
-                // hidden or minimized window will not be revealed by
-                // activation either -- none of those should suppress the
-                // switch to where the app's real windows live.
-                if (onscreen) {
-                    onCurrentSpace = true;
-                    break;
-                }
-                continue;
-            }
-            unsigned int index;
-            if (!haveCandidate && iss_space_index_for_id(info->spaceIds, info->spaceCount, spaceId, &index)) {
-                haveCandidate = true;
-                candidateIndex = index;
-            }
-        }
-        CFRelease(spaces);
     }
     CFRelease(windows);
+    return found;
+}
 
-    if (onCurrentSpace) {
-        *outIndex = effectiveCurrent;
-        return true;
-    }
-    if (haveCandidate) {
-        *outIndex = candidateIndex;
-        return true;
-    }
-    return false;
+bool iss_get_space_index_for_app(pid_t pid, const ISSSpaceInfo *info, unsigned int *outIndex) {
+    unsigned int display;
+    return info && outIndex && info->spaceCount > 0
+        && find_space_of_app(pid, info, 1, &display, outIndex);
 }
 
 bool iss_window_id_for_ax_element(const void *element, uint32_t *outWindowId) {
@@ -1337,136 +1435,67 @@ bool iss_window_id_for_ax_element(const void *element, uint32_t *outWindowId) {
     return true;
 }
 
-bool iss_get_space_index_for_window(uint32_t windowId, const ISSSpaceInfo *info, unsigned int *outIndex) {
-    if (!info || !outIndex || info->spaceCount == 0 || windowId == 0) {
-        return false;
-    }
-    if (&CGSCopySpacesForWindows == NULL || !cgs_symbols_available()) {
-        return false;
-    }
-    CGSConnectionID connection = CGSMainConnectionID();
-    if (connection == 0) {
-        return false;
-    }
-
-    unsigned int predicted;
-    unsigned int effectiveCurrent =
-        get_prediction(info->displayID, &predicted) ? predicted : info->currentIndex;
-    if (effectiveCurrent >= info->spaceCount) {
-        effectiveCurrent = info->currentIndex;
-    }
-    uint64_t currentSpaceId =
-        effectiveCurrent < ISS_MAX_SPACES ? info->spaceIds[effectiveCurrent] : 0;
-
-    CFNumberRef windowNumber = CFNumberCreate(NULL, kCFNumberSInt32Type, &windowId);
-    if (!windowNumber) {
-        return false;
-    }
-    CFArrayRef oneWindow = CFArrayCreate(NULL, (const void **)&windowNumber, 1, &kCFTypeArrayCallBacks);
-    CFRelease(windowNumber);
-    if (!oneWindow) {
-        return false;
-    }
-    CFArrayRef spaces = CGSCopySpacesForWindows(connection, kISSSpacesMaskAll, oneWindow);
-    CFRelease(oneWindow);
-    if (!spaces) {
-        return false;
-    }
-
-    bool onCurrentSpace = false;
-    bool haveCandidate = false;
-    unsigned int candidateIndex = 0;
-
-    CFIndex spaceEntryCount = CFArrayGetCount(spaces);
-    for (CFIndex j = 0; j < spaceEntryCount; j++) {
-        CFNumberRef idNumber = (CFNumberRef)CFArrayGetValueAtIndex(spaces, j);
-        int64_t rawId = 0;
-        if (!idNumber || CFGetTypeID(idNumber) != CFNumberGetTypeID()
-            || !CFNumberGetValue(idNumber, kCFNumberSInt64Type, &rawId) || rawId == 0) {
-            continue;
-        }
-        uint64_t spaceId = (uint64_t)rawId;
-        // A sticky/all-spaces window is reachable right here; the focused
-        // window being presented is proof enough -- no visibility filter.
-        if (currentSpaceId != 0 && spaceId == currentSpaceId) {
-            onCurrentSpace = true;
-            break;
-        }
-        unsigned int index;
-        if (!haveCandidate && iss_space_index_for_id(info->spaceIds, info->spaceCount, spaceId, &index)) {
-            haveCandidate = true;
-            candidateIndex = index;
-        }
-    }
-    CFRelease(spaces);
-
-    if (onCurrentSpace) {
-        *outIndex = effectiveCurrent;
-        return true;
-    }
-    if (haveCandidate) {
-        *outIndex = candidateIndex;
-        return true;
-    }
-    return false;
+// Testable helper: whether a space from CGSCopyManagedDisplaySpaces belongs to a
+// full-screen app that has quit. Such a space stays current while it closes, and
+// all that time its entry lacks the process id it otherwise has.
+bool iss_space_is_closing(CFDictionaryRef space) {
+    CFNumberRef type = (CFNumberRef)CFDictionaryGetValue(space, CFSTR("type"));
+    int value = 0;
+    return type && CFGetTypeID(type) == CFNumberGetTypeID()
+        && CFNumberGetValue(type, kCFNumberIntType, &value)
+        && value == kCGSSpaceTypeFullScreen
+        && !CFDictionaryContainsKey(space, CFSTR("pid"));
 }
 
-bool iss_is_full_screen_space_closing(pid_t pid) {
-    ISSSpaceInfo info;
-    if (pid <= 0 || !iss_get_space_info(&info) || !info.currentIsFullScreen) {
-        return false;
-    }
+bool iss_is_full_screen_space_closing(void) {
+    if (!cgs_symbols_available()) return false;
+    CFArrayRef displays = CGSCopyManagedDisplaySpaces(CGSMainConnectionID(), NULL);
+    if (!displays) return false;
 
-    CFArrayRef windowList = CGWindowListCopyWindowInfo(
-        kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
-    if (!windowList) {
-        return false;
+    bool closing = false;
+    for (CFIndex i = 0; i < CFArrayGetCount(displays) && !closing; i++) {
+        CFTypeRef display = CFArrayGetValueAtIndex(displays, i);
+        if (!display || CFGetTypeID(display) != CFDictionaryGetTypeID()) continue;
+        CFTypeRef space = CFDictionaryGetValue((CFDictionaryRef)display, CFSTR("Current Space"));
+        closing = space && CFGetTypeID(space) == CFDictionaryGetTypeID()
+            && iss_space_is_closing((CFDictionaryRef)space);
     }
-    CFMutableArrayRef windows = iss_copy_layer0_windows_for_pid(windowList, pid);
-    CFRelease(windowList);
-    if (!windows) {
-        return true;
-    }
-    CFRelease(windows);
-    return false;
+    CFRelease(displays);
+    return closing;
 }
 
 bool iss_is_switch_pending(void) {
-    ISSSpaceInfo info;
-    unsigned int predicted;
-    return iss_get_space_info(&info)
-        && get_prediction(info.displayID, &predicted)
-        && predicted != info.currentIndex;
+    ISSSpaceInfo displays[ISS_MAX_DISPLAYS];
+    unsigned int count = iss_get_all_space_info(displays, ISS_MAX_DISPLAYS);
+    for (unsigned int i = 0; i < count; i++) {
+        unsigned int predicted;
+        if (get_prediction(displays[i].displayID, &predicted) && predicted != displays[i].currentIndex) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool iss_switch_to_window(uint32_t windowId) {
-    ISSSpaceInfo info;
-    if (!iss_get_space_info(&info)) {
-        return false;
-    }
-
-    unsigned int targetIndex = 0;
-    if (!iss_get_space_index_for_window(windowId, &info, &targetIndex)) {
-        return false;
-    }
-
-    return iss_switch_to_index_with_info(&info, targetIndex);
+    ISSSpaceInfo displays[ISS_MAX_DISPLAYS];
+    unsigned int count = iss_get_all_space_info(displays, ISS_MAX_DISPLAYS);
+    unsigned int display, index;
+    bool isCurrent;
+    // No visibility filter here: the window is being focused, which is proof
+    // enough. A window on all spaces is reachable right here.
+    return windowId != 0 && window_lookup_available()
+        && find_space_of_window(windowId, displays, count, true, &display, &index, &isCurrent)
+        && iss_switch_to_index_with_info(&displays[display], index);
 }
 
 bool iss_switch_to_app(pid_t pid) {
-    ISSSpaceInfo info;
-    if (!iss_get_space_info(&info)) {
-        return false;
-    }
-
-    unsigned int targetIndex = 0;
-    if (!iss_get_space_index_for_app(pid, &info, &targetIndex)) {
-        return false;
-    }
-
+    ISSSpaceInfo displays[ISS_MAX_DISPLAYS];
+    unsigned int count = iss_get_all_space_info(displays, ISS_MAX_DISPLAYS);
+    unsigned int display, index;
     // Same snapshot for lookup and switch; the current==target check inside
     // provides the no-op path.
-    return iss_switch_to_index_with_info(&info, targetIndex);
+    return find_space_of_app(pid, displays, count, &display, &index)
+        && iss_switch_to_index_with_info(&displays[display], index);
 }
 
 void iss_set_swipe_override(bool enabled) {
@@ -1481,14 +1510,18 @@ void iss_set_gesture_speed(double speed) {
     gestureSpeed = speed;
 }
 
+void iss_forget_pending_switches(void) {
+    if (predictionsDict) {
+        CFDictionaryRemoveAllValues(predictionsDict);
+    }
+}
+
 void iss_reset_predictions(void) {
     // Space-change notifications fire for every intermediate hop of our own
     // gestures; ignore them until the burst has settled -- unless someone else
     // has gestured since, in which case the prediction is what is wrong.
     if (gestures_in_flight() && !movedByOthers) return;
-    if (predictionsDict) {
-        CFDictionaryRemoveAllValues(predictionsDict);
-    }
+    iss_forget_pending_switches();
 }
 
 void iss_set_switch_callback(ISSSwitchCallback callback) {

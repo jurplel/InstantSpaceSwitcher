@@ -9,7 +9,8 @@ final class OSDWindow {
 
   private init() {}
 
-  func show(message: String) {
+  /// - Parameter display: Where the switch happened; the pointer's display if unknown.
+  func show(message: String, on display: CGDirectDisplayID = kCGNullDirectDisplay) {
     guard UserDefaults.standard.bool(forKey: "showOSD") else { return }
     // Mission Control OSD suppression requires overlay detection enabled
     let overlayDetectionEnabled = UserDefaults.standard.bool(forKey: "overlayDetectionEnabled")
@@ -28,11 +29,15 @@ final class OSDWindow {
 
     label.stringValue = message
 
-    // Position on cursor's screen
     let windowSize: CGFloat = 140
     let mouseLocation = NSEvent.mouseLocation
+    let screenNumber = NSDeviceDescriptionKey("NSScreenNumber")
     let screen =
-      NSScreen.screens.first(where: { $0.frame.contains(mouseLocation) }) ?? NSScreen.main
+      NSScreen.screens.first(where: {
+        display != kCGNullDirectDisplay
+          && $0.deviceDescription[screenNumber] as? CGDirectDisplayID == display
+      })
+      ?? NSScreen.screens.first(where: { $0.frame.contains(mouseLocation) }) ?? NSScreen.main
     if let screen = screen {
       let screenFrame = screen.visibleFrame
       let x = screenFrame.midX - windowSize / 2

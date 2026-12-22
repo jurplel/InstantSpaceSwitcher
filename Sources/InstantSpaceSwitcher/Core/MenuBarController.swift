@@ -4,6 +4,7 @@ import ISS
 @MainActor
 final class MenuBarController: NSObject, NSMenuDelegate {
   private(set) var statusItem: NSStatusItem!
+  private(set) var isMenuOpen = false
   private var leftMenuItem: NSMenuItem?
   private var rightMenuItem: NSMenuItem?
   private var spacesMenuItem: NSMenuItem?
@@ -198,7 +199,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
   }
 
+  func menuDidClose(_ menu: NSMenu) {
+    guard menu === statusItem.menu else { return }
+    isMenuOpen = false
+    scheduleRefresh(after: 0.25)
+  }
+
   func menuWillOpen(_ menu: NSMenu) {
+    if menu === statusItem.menu { isMenuOpen = true }
     if menu === statusItem.menu || menu === spacesMenuItem?.submenu {
       scheduleRefresh(after: 0.05)
     }

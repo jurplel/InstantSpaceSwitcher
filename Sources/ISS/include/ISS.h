@@ -4,10 +4,14 @@
 #include <stdbool.h>
 #include <sys/types.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
 
 /** Maximum number of per-display space ids retained in ISSSpaceInfo. The true
  * space count is not capped; only the id array is. */
 #define ISS_MAX_SPACES 64
+
+/** Maximum number of displays looked at. */
+#define ISS_MAX_DISPLAYS 16
 
 /** @brief Initialize resources
  * @return true on success, false on failure
@@ -33,7 +37,6 @@ typedef struct {
     /** CGS space id (id64) for each index, in switching order. Entries beyond
      * ISS_MAX_SPACES are not recorded; spaceCount stays the true count. */
     uint64_t spaceIds[ISS_MAX_SPACES];
-    bool currentIsFullScreen;  /**< The active space belongs to a full-screen app */
 } ISSSpaceInfo;
 
 /**
@@ -56,6 +59,25 @@ bool iss_get_space_info(ISSSpaceInfo *info);
  * @return true on success, false if unavailable (e.g. API failure)
  */
 bool iss_get_menubar_space_info(ISSSpaceInfo *info);
+
+/**
+ * @brief Retrieves the space info of every display.
+ * @return The number of entries written.
+ */
+unsigned int iss_get_all_space_info(ISSSpaceInfo *infos, unsigned int capacity);
+
+/**
+ * @brief The display an ISSSpaceInfo's displayID stands for.
+ * @return kCGNullDirectDisplay if it is unknown, or stands for all displays.
+ */
+CGDirectDisplayID iss_display_for_id(const char *displayID);
+
+/**
+ * @brief How many times the user has switched space, by shortcut or by swipe.
+ *
+ * Compare two readings to learn whether they did in between.
+ */
+unsigned long iss_user_switch_count(void);
 
 /**
  * @brief Determines if a move in the given direction is allowed for the info.
@@ -103,26 +125,12 @@ bool iss_get_space_index_for_app(pid_t pid, const ISSSpaceInfo *info, unsigned i
 bool iss_window_id_for_ax_element(const void *element, uint32_t *outWindowId);
 
 /**
- * @brief Resolves the space index a specific window lives on.
- *
- * Unlike the app-level lookup there is no visibility filtering: callers pass
- * a window that is being focused, which is window-level truth by itself.
- * Sticky/all-spaces windows resolve to the current index (no-op for callers).
- *
- * @param windowId CG window id.
- * @param info Space snapshot to resolve against.
- * @param outIndex Receives the zero-based index.
- * @return true if resolved; false when the window is on no known space of
- *         this display or the CGS API is unavailable.
- */
-bool iss_get_space_index_for_window(uint32_t windowId, const ISSSpaceInfo *info, unsigned int *outIndex);
-
-/**
  * @brief Instantly switches to the space a specific window lives on.
  *
  * The window-level companion of iss_switch_to_app, intended for following
  * focus changes (an app ordering a window front without an activation edge,
- * or focus moving between one app's windows on different spaces).
+ * or focus moving between one app's windows on different spaces). Works on
+ * whichever display the window is, without moving the pointer.
  *
  * @param windowId CG window id.
  * @return true if already on the window's space or switches were posted.
@@ -137,18 +145,17 @@ bool iss_switch_to_window(uint32_t windowId);
  * itself. A switch posted in between is computed from a layout that is about to
  * change and collides with that move.
  *
- * @param pid Process that was active on the space; it may have exited.
- * @return true if the current space is a full-screen one and the process has no
- *         windows left.
+ * @return true if that is happening on any display.
  */
-bool iss_is_full_screen_space_closing(pid_t pid);
+bool iss_is_full_screen_space_closing(void);
 
 /**
  * @brief Instantly switches to the space of an application's windows.
  *
  * Intended for following app activation (e.g. Cmd-Tab with the Dock's
  * workspaces-auto-swoosh disabled). No-ops (returning true) when the app is
- * already reachable on the current space.
+ * already in view on some display. Otherwise switches the display its
+ * frontmost window is on, without moving the pointer.
  *
  * @param pid Process id of the activated application.
  * @return true if already on a suitable space or switches were posted.
@@ -167,8 +174,9 @@ void iss_set_swipe_override(bool enabled);
 /**
  * @brief Callback invoked after any successful space switch.
  * @param newSpaceIndex Zero-based index of the space that was switched to.
+ * @param displayID The display it is on, valid during the call.
  */
-typedef void (*ISSSwitchCallback)(unsigned int newSpaceIndex);
+typedef void (*ISSSwitchCallback)(unsigned int newSpaceIndex, const char *displayID);
 
 /**
  * @brief Registers a callback invoked after each successful space switch.
@@ -200,6 +208,10 @@ void iss_sync_with_dock(void);
  * @brief Returns true while one of our own switches is posted but not yet done.
  */
 bool iss_is_switch_pending(void);
+
+/** @brief Gives up on our own switches that have not happened, so that the
+ * current space counts again. */
+void iss_forget_pending_switches(void);
 
 /**
  * @brief Returns true while Mission Control or App Exposé is open or closing.

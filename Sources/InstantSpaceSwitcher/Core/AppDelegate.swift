@@ -8,8 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private let menuBarController = MenuBarController()
   private let hotkeyStore = HotkeyStore.shared
   private lazy var preferencesWindowController = PreferencesWindowController()
-  private var currentSpaceIndex: UInt32?
-  private var lastSpaceIndex: UInt32?
+  private var spaceHistory = SpaceHistory()
   private var cancellables = Set<AnyCancellable>()
   private var spaceChangeObserver: Any?
   private var appActivationObserver: Any?
@@ -56,9 +55,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       follower.setEnabled(true)
     }
 
-    iss_set_switch_callback { newSpaceIndex in
+    iss_set_switch_callback { newSpaceIndex, displayID in
+      let display = iss_display_for_id(displayID)
       DispatchQueue.main.async {
-        OSDWindow.shared.show(message: "\(newSpaceIndex + 1)")
+        OSDWindow.shared.show(message: "\(newSpaceIndex + 1)", on: display)
       }
     }
 
@@ -354,22 +354,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   private func performSpaceLastSpace() {
-    guard let lastSpaceIndex, lastSpaceIndex != currentSpaceIndex else {
+    // Like the other shortcuts, this acts on the display the pointer is on.
+    var info = ISSSpaceInfo()
+    guard iss_get_space_info(&info),
+      let last = spaceHistory.previousSpace(on: info.display),
+      let index = info.ids.firstIndex(of: last)
+    else {
       NSSound.beep()
       return
     }
 
-    performSpaceSwitchToIndex(lastSpaceIndex)
+    performSpaceSwitchToIndex(UInt32(index))
   }
 
   private func refreshSpaceInfo() {
-    var info = ISSSpaceInfo()
-    if iss_get_menubar_space_info(&info) {
-      if currentSpaceIndex != info.currentIndex {
-        lastSpaceIndex = currentSpaceIndex
-        currentSpaceIndex = info.currentIndex
+    for info in ISSSpaceInfo.all() {
+      if let space = info.currentSpace {
+        spaceHistory.record(space, on: info.display)
       }
+    }
 
+    // The menu acts on the display it was opened on, which has the pointer.
+    var info = ISSSpaceInfo()
+    let found =
+      menuBarController.isMenuOpen
+      ? iss_get_space_info(&info) : iss_get_menubar_space_info(&info)
+    if found {
       menuBarController.updateWithSpaceInfo(info)
     } else {
       menuBarController.updateWithSpaceInfo(nil)
