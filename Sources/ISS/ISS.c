@@ -161,33 +161,17 @@ static bool extract_space_info_from_display(CFDictionaryRef displayDict,
                                             ISSSpaceInfo *outInfo);
 static bool load_space_info_for_display(ISSSpaceInfo *info, bool useCursorDisplay);
 static bool iss_perform_switch_gesture(const char *displayID, ISSDirection direction, double velocity);
-static bool iss_switch_with_info(const ISSSpaceInfo *info, ISSDirection direction);
+static uint64_t effective_current_space(const ISSSpaceInfo *info, unsigned int *outIndex);
+bool iss_space_index_for_id(const uint64_t *spaceIds, unsigned int spaceCount,
+                            uint64_t spaceId, unsigned int *outIndex);
+static bool send_switch(const ISSSpaceInfo *info, unsigned int targetIndex, int attempts);
+static bool switch_after_overlay_closes(const char *displayID, const unsigned int *target, int steps);
 static bool iss_should_block_switch(const ISSSpaceInfo *info, ISSDirection direction);
 static bool iss_switch_to_index_with_info(const ISSSpaceInfo *info, unsigned int targetIndex);
 
 static ISSDirection iss_direction_from_gesture_value(double value) {
     // Map the intercepted gesture value to the app's logical direction.
     return value > 0.0 ? ISSDirectionRight : ISSDirectionLeft;
-}
-
-// Perform a swipe-override switch: get space info, compute target, switch,
-// and notify the handler with the target index.
-static void swipe_override_switch(ISSDirection dir) {
-    userSwitchCount++;
-    ISSSpaceInfo info;
-    if (!iss_get_space_info(&info)) {
-        iss_perform_switch_gesture(NULL, dir, gestureSpeed);
-        return;
-    }
-
-    unsigned int predicted;
-    unsigned int current = get_prediction(info.displayID, &predicted) ? predicted : info.currentIndex;
-    unsigned int target = dir == ISSDirectionLeft ? current - 1 : current + 1;
-
-    if (iss_switch_with_info(&info, dir)) {
-        set_prediction(info.displayID, target);
-        if (switchCallback) { switchCallback(target, info.displayID); }
-    }
 }
 
 static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
@@ -277,7 +261,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
                 if (progress != 0.0) {
                     ISSDirection dir = iss_direction_from_gesture_value(progress);
                     swipeFired = true;
-                    swipe_override_switch(dir);
+                    iss_switch(dir);
                 }
             }
             return NULL;
@@ -291,7 +275,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
                 if (velocity != 0.0) {
                     ISSDirection dir = iss_direction_from_gesture_value(velocity);
                     swipeFired = true;
-                    swipe_override_switch(dir);
+                    iss_switch(dir);
                 }
             }
             swipeTracking = false;
@@ -963,10 +947,16 @@ typedef void (*CGSNotifyProc)(uint32_t type, void *data, size_t length, void *co
 typedef CGError (*CGSRegisterConnectionNotifyProcFn)(CGSConnectionID, CGSNotifyProc, uint32_t, void *);
 typedef CGError (*CGSRequestNotificationsForWindowsFn)(CGSConnectionID, const CGWindowID *, int);
 
-static void (*overlayClosedCallback)(void *) = NULL;
-static void *overlayClosedContext = NULL;
+typedef struct {
+    void (*callback)(void *);
+    void *context;
+} OverlayListener;
+static OverlayListener overlayListeners[4];
+static double overlayClosedAt = 0.0;
+static const int kOverlayListenerCount = sizeof(overlayListeners) / sizeof(overlayListeners[0]);
 
 static bool request_overlay_window_notifications(void);
+static void perform_deferred_switch(void *context);
 
 static void overlay_window_closed(uint32_t type, void *data, size_t length,
                                   void *context, CGSConnectionID connection) {
@@ -975,13 +965,21 @@ static void overlay_window_closed(uint32_t type, void *data, size_t length,
     (void)length;
     (void)context;
     (void)connection;
-    if (!overlayClosedCallback) return;
+    if (!overlayListeners[0].callback) return;
     // An overlay has several windows; the last one to go is the one that counts.
     // Some may have been added since the previous request.
     if (iss_is_overlay_open() && request_overlay_window_notifications()) return;
-    void (*callback)(void *) = overlayClosedCallback;
-    overlayClosedCallback = NULL;
-    callback(overlayClosedContext);
+    overlayClosedAt = iss_monotonic_seconds();
+    OverlayListener listeners[sizeof(overlayListeners) / sizeof(overlayListeners[0])];
+    memcpy(listeners, overlayListeners, sizeof(listeners));
+    memset(overlayListeners, 0, sizeof(overlayListeners));
+    // What the user asked for goes first, so that a held follow sees it.
+    for (int i = 0; i < kOverlayListenerCount; i++) {
+        if (listeners[i].callback == perform_deferred_switch) listeners[i].callback(NULL);
+    }
+    for (int i = 0; i < kOverlayListenerCount && listeners[i].callback; i++) {
+        if (listeners[i].callback != perform_deferred_switch) listeners[i].callback(listeners[i].context);
+    }
 }
 
 // Asks for a notification when any window the overlay has now is closed.
@@ -1034,9 +1032,13 @@ static bool request_overlay_window_notifications(void) {
 
 bool iss_notify_when_overlay_closes(void (*callback)(void *context), void *context) {
     if (!request_overlay_window_notifications()) return false;
-    overlayClosedCallback = callback;
-    overlayClosedContext = context;
-    return true;
+    for (int i = 0; i < kOverlayListenerCount; i++) {
+        if (!overlayListeners[i].callback || overlayListeners[i].callback == callback) {
+            overlayListeners[i] = (OverlayListener){callback, context};
+            return true;
+        }
+    }
+    return false;
 }
 
 void iss_sync_with_dock(void) {
@@ -1147,17 +1149,6 @@ bool iss_get_menubar_space_info(ISSSpaceInfo *info) {
     return load_space_info_for_display(info, false);
 }
 
-static bool iss_switch_with_info(const ISSSpaceInfo *info, ISSDirection direction) {
-    if (iss_should_block_switch(info, direction)) {
-        return false;
-    }
-    if (!iss_perform_switch_gesture(info->displayID, direction, gestureSpeed)) {
-        return false;
-    }
-
-    return true;
-}
-
 unsigned long iss_user_switch_count(void) {
     return userSwitchCount;
 }
@@ -1165,20 +1156,16 @@ unsigned long iss_user_switch_count(void) {
 bool iss_switch(ISSDirection direction) {
     userSwitchCount++;
     ISSSpaceInfo info;
-    if (iss_get_space_info(&info)) {
-        unsigned int predicted;
-        unsigned int current = get_prediction(info.displayID, &predicted) ? predicted : info.currentIndex;
-        unsigned int target = direction == ISSDirectionLeft ? current - 1 : current + 1;
-
-        if (!iss_switch_with_info(&info, direction)) {
-            return false;
-        }
-        set_prediction(info.displayID, target);
-        if (switchCallback) { switchCallback(target, info.displayID); }
-        return true;
+    if (!iss_get_space_info(&info)) {
+        return iss_perform_switch_gesture(NULL, direction, gestureSpeed);
     }
+    const int step = direction == ISSDirectionLeft ? -1 : 1;
+    if (switch_after_overlay_closes(info.displayID, NULL, step)) return true;
+    if (iss_should_block_switch(&info, direction)) return false;
 
-    return iss_perform_switch_gesture(NULL, direction, gestureSpeed);
+    unsigned int index;
+    effective_current_space(&info, &index);
+    return send_switch(&info, index + (unsigned int)step, 0);
 }
 
 // Switch to targetIndex using an already-loaded snapshot, so callers can use
@@ -1190,29 +1177,7 @@ static bool iss_switch_to_index_with_info(const ISSSpaceInfo *info, unsigned int
     if (outOfBounds) {
         targetIndex = info->spaceCount - 1;
     }
-
-    unsigned int predicted;
-    unsigned int currentIndex = get_prediction(info->displayID, &predicted) ? predicted : info->currentIndex;
-
-    if (currentIndex == targetIndex) {
-        return !outOfBounds;
-    }
-
-    ISSDirection direction = currentIndex < targetIndex ? ISSDirectionRight : ISSDirectionLeft;
-    unsigned int steps = direction == ISSDirectionRight ? (targetIndex - currentIndex) : (currentIndex - targetIndex);
-
-    // Multiply velocity by number of steps for faster multi-space switching
-    double velocity = gestureSpeed * steps;
-
-    for (unsigned int i = 0; i < steps; i++) {
-        if (!iss_perform_switch_gesture(info->displayID, direction, velocity)) {
-            return false;
-        }
-    }
-
-    set_prediction(info->displayID, targetIndex);
-    if (switchCallback) { switchCallback(targetIndex, info->displayID); }
-    return !outOfBounds;
+    return send_switch(info, targetIndex, 0) && !outOfBounds;
 }
 
 bool iss_switch_to_index(unsigned int targetIndex) {
@@ -1221,8 +1186,194 @@ bool iss_switch_to_index(unsigned int targetIndex) {
     if (!iss_get_space_info(&info)) {
         return false;
     }
-
+    if (targetIndex < info.spaceCount
+        && switch_after_overlay_closes(info.displayID, &targetIndex, 0)) {
+        return true;
+    }
     return iss_switch_to_index_with_info(&info, targetIndex);
+}
+
+// MARK: - Making sure a switch happens
+
+// macOS drops swipes without a word while Mission Control or App Exposé is
+// closing, and for some 10 ms after. So a switch asked for in that time waits
+// until the overlay is gone, and every switch is checked for having happened.
+
+// Where our latest switch on a display is meant to end up, until it has.
+typedef struct {
+    char displayID[128];
+    CGSSpaceID from;
+    CGSSpaceID goal; // 0 once it is reached or given up
+    int attempts;
+    unsigned int generation;
+} ExpectedSwitch;
+static ExpectedSwitch expectedSwitches[ISS_MAX_DISPLAYS];
+static const int kMaxSwitchAttempts = 3;
+
+// What the user asked for while an overlay was closing.
+static struct {
+    bool active;
+    char displayID[128];
+    bool hasTarget;
+    unsigned int target;
+    int steps; // relative to the target, or else to where the overlay leaves us
+} deferredSwitch;
+
+// Testable helper: how far a switch has come, by the indices of its spaces.
+ISSSwitchProgress iss_switch_progress(unsigned int from, unsigned int goal, unsigned int current) {
+    if (current == goal) return ISSSwitchArrived;
+    if (current == from) return ISSSwitchNotStarted;
+    bool between = from < goal ? current > from && current < goal : current < from && current > goal;
+    return between ? ISSSwitchOnItsWay : ISSSwitchElsewhere;
+}
+
+// Testable helper: where a deferred switch goes. It stops at the last space.
+unsigned int iss_deferred_target(const unsigned int *target, int steps, unsigned int current,
+                                 unsigned int spaceCount) {
+    long index = (long)(target ? *target : current) + steps;
+    if (index < 0) return 0;
+    return index >= (long)spaceCount ? spaceCount - 1 : (unsigned int)index;
+}
+
+static bool space_info_for_id(const char *displayID, ISSSpaceInfo *outInfo) {
+    ISSSpaceInfo displays[ISS_MAX_DISPLAYS];
+    unsigned int count = iss_get_all_space_info(displays, ISS_MAX_DISPLAYS);
+    for (unsigned int i = 0; i < count; i++) {
+        if (strcmp(displays[i].displayID, displayID) == 0) {
+            *outInfo = displays[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+static void check_expected_switch(ExpectedSwitch *expected);
+
+static void expect_switch(const ISSSpaceInfo *info, unsigned int targetIndex, int attempts) {
+    if (info->currentIndex >= ISS_MAX_SPACES || targetIndex >= ISS_MAX_SPACES) return;
+    ExpectedSwitch *slot = NULL;
+    for (int i = 0; i < ISS_MAX_DISPLAYS && !slot; i++) {
+        if (strcmp(expectedSwitches[i].displayID, info->displayID) == 0) slot = &expectedSwitches[i];
+    }
+    for (int i = 0; i < ISS_MAX_DISPLAYS && !slot; i++) {
+        if (expectedSwitches[i].goal == 0) slot = &expectedSwitches[i];
+    }
+    if (!slot) return;
+    strlcpy(slot->displayID, info->displayID, sizeof(slot->displayID));
+    slot->from = info->spaceIds[info->currentIndex];
+    slot->goal = info->spaceIds[targetIndex];
+    slot->attempts = attempts;
+    const unsigned int generation = ++slot->generation;
+
+    // An instant switch takes some 30 ms per space, an animated one most of a
+    // second. Right after an overlay a dropped one is likely, so look sooner.
+    // Each attempt waits longer: macOS once took 1.3 s to recover.
+    const bool afterOverlay = iss_monotonic_seconds() - overlayClosedAt < 0.05;
+    const double patience =
+        (gestureSpeed < kModernAnimatedFlingLimit ? 1.5 : afterOverlay ? 0.1 : 0.25) * (1 << attempts);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(patience * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (slot->generation == generation && slot->goal != 0) check_expected_switch(slot);
+    });
+}
+
+static bool send_switch(const ISSSpaceInfo *info, unsigned int targetIndex, int attempts) {
+    unsigned int index;
+    effective_current_space(info, &index);
+    if (index == targetIndex) return true;
+
+    ISSDirection direction = index < targetIndex ? ISSDirectionRight : ISSDirectionLeft;
+    unsigned int steps = direction == ISSDirectionRight ? targetIndex - index : index - targetIndex;
+    // Multiply velocity by number of steps for faster multi-space switching
+    double velocity = gestureSpeed * steps;
+    for (unsigned int i = 0; i < steps; i++) {
+        if (!iss_perform_switch_gesture(info->displayID, direction, velocity)) {
+            return false;
+        }
+    }
+
+    set_prediction(info->displayID, targetIndex);
+    expect_switch(info, targetIndex, attempts);
+    if (attempts == 0 && switchCallback) { switchCallback(targetIndex, info->displayID); }
+    return true;
+}
+
+static void check_expected_switch(ExpectedSwitch *expected) {
+    const CGSSpaceID goal = expected->goal;
+    expected->goal = 0;
+    // The Dock does not answer while it is switching.
+    iss_sync_with_dock();
+
+    ISSSpaceInfo info;
+    unsigned int from, target;
+    if (movedByOthers
+        || !space_info_for_id(expected->displayID, &info)
+        || !iss_space_index_for_id(info.spaceIds, info.spaceCount, goal, &target)
+        || !iss_space_index_for_id(info.spaceIds, info.spaceCount, expected->from, &from)) {
+        return;
+    }
+    switch (iss_switch_progress(from, target, info.currentIndex)) {
+    case ISSSwitchArrived:
+    case ISSSwitchElsewhere:
+        return;
+    case ISSSwitchOnItsWay:
+        expect_switch(&info, target, expected->attempts);
+        return;
+    case ISSSwitchNotStarted:
+        break;
+    }
+
+    iss_forget_pending_switches();
+    if (iss_is_overlay_open()) {
+        (void)switch_after_overlay_closes(info.displayID, NULL, (int)target - (int)info.currentIndex);
+    } else if (expected->attempts < kMaxSwitchAttempts) {
+        (void)send_switch(&info, target, expected->attempts + 1);
+    }
+}
+
+// An overlay that is closing still has its windows, but no longer an
+// accessibility element. While it is open, swipes do work.
+static bool is_overlay_closing(void) {
+    if (!iss_requires_event_augmentation()) return false;
+    CFArrayRef all = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+    if (!all) return false;
+    bool hasWindows = iss_overlay_windows_in_window_list(all);
+    CFRelease(all);
+    return hasWindows && overlay_from_window_manager() == ISSOverlayNone;
+}
+
+static void perform_deferred_switch(void *context) {
+    (void)context;
+    if (!deferredSwitch.active) return;
+    deferredSwitch.active = false;
+    // Whatever was activated by the closing itself is not to be followed.
+    userSwitchCount++;
+    iss_forget_pending_switches();
+    ISSSpaceInfo info;
+    if (space_info_for_id(deferredSwitch.displayID, &info)) {
+        unsigned int target = iss_deferred_target(
+            deferredSwitch.hasTarget ? &deferredSwitch.target : NULL,
+            deferredSwitch.steps, info.currentIndex, info.spaceCount);
+        (void)send_switch(&info, target, 0);
+    }
+}
+
+// Opened from a full-screen space, Mission Control shows the desktop until it
+// has closed. So a relative switch is counted from the space it leaves us on.
+static bool switch_after_overlay_closes(const char *displayID, const unsigned int *target, int steps) {
+    if (!is_overlay_closing()
+        || !iss_notify_when_overlay_closes(perform_deferred_switch, NULL)) {
+        return false;
+    }
+    if (!deferredSwitch.active || target || strcmp(deferredSwitch.displayID, displayID) != 0) {
+        deferredSwitch.active = true;
+        strlcpy(deferredSwitch.displayID, displayID, sizeof(deferredSwitch.displayID));
+        deferredSwitch.hasTarget = target != NULL;
+        deferredSwitch.target = target ? *target : 0;
+        deferredSwitch.steps = 0;
+    }
+    deferredSwitch.steps += steps;
+    return true;
 }
 
 // Mask for CGSCopySpacesForWindows: current | other | user space types.
@@ -1471,6 +1622,13 @@ bool iss_is_switch_pending(void) {
         unsigned int predicted;
         if (get_prediction(displays[i].displayID, &predicted) && predicted != displays[i].currentIndex) {
             return true;
+        }
+        for (int k = 0; k < ISS_MAX_DISPLAYS && !movedByOthers; k++) {
+            if (expectedSwitches[k].goal != 0
+                && strcmp(expectedSwitches[k].displayID, displays[i].displayID) == 0
+                && expectedSwitches[k].goal != displays[i].spaceIds[displays[i].currentIndex]) {
+                return true;
+            }
         }
     }
     return false;

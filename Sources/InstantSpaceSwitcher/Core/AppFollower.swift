@@ -21,9 +21,8 @@ import ISS
 /// - Mission Control or App Exposé is open, where macOS does the switching:
 ///   hold until it closes.
 ///
-/// One thing is not announced by anything: for some 10 ms after Mission Control
-/// has gone, macOS still drops swipes. So the result is checked, and a switch
-/// that did not happen is made again; see watchForLostSwitch.
+/// In case that event never comes, a held follow is looked at again; see
+/// watchForSilence. ISS itself makes sure that its switches happen.
 ///
 /// A held follow is dropped once the user switches Space themselves: they have
 /// moved on. All displays count, and the pointer stays where it is.
@@ -44,7 +43,6 @@ final class AppFollower {
     let target: Target
     /// To tell whether the user has switched Space since.
     let userSwitches = iss_user_switch_count()
-    var attempts = 0
   }
 
   private let focusObserver = FocusedWindowObserver()
@@ -53,7 +51,7 @@ final class AppFollower {
 
   /// Waiting for the event that settles the state it depends on.
   private var held: Candidate?
-  private var lostSwitchCheck: DispatchWorkItem?
+  private var silenceCheck: DispatchWorkItem?
   /// The active app if it had no window anywhere yet when it was activated.
   private var windowlessPid: pid_t?
   /// The current Space of each display when macOS last announced a change.
@@ -165,7 +163,7 @@ final class AppFollower {
     }
     if isSwitchUnderWay() {
       hold(candidate, "a switch is under way")
-      watchForLostSwitch(candidate)
+      watchForSilence()
       return
     }
 
@@ -183,44 +181,34 @@ final class AppFollower {
         && iss_switch_to_window(windowId)
       DebugLog.log("window \(windowId) of \(candidate.pid): \(found ? "on its Space" : "not on any Space")")
     }
-    if found {
-      watchForLostSwitch(candidate)
-      onFollow?()
-    }
+    if found { onFollow?() }
   }
 
   private func forgetCandidate() {
     held = nil
-    lostSwitchCheck?.cancel()
-    lostSwitchCheck = nil
+    silenceCheck?.cancel()
+    silenceCheck = nil
   }
 
-  /// Makes our own switch again if macOS dropped it. A switch takes some 30 ms
-  /// per Space, so one without any progress for this long is not coming. Each
-  /// attempt waits longer: macOS once took 1.3 s to accept swipes again.
-  ///
-  /// The same goes for a change that macOS does not announce after all.
-  private func watchForLostSwitch(_ candidate: Candidate) {
-    guard candidate.attempts < 3, isSwitchUnderWay() else { return }
+  /// macOS announces every Space change, but not one that never happened, nor
+  /// always one that comes with a display. Once nothing moves, that is settled.
+  private func watchForSilence() {
     let before = Self.currentSpaces()
     let check = DispatchWorkItem { [weak self] in
       MainActor.assumeIsolated {
-        guard let self, self.isSwitchUnderWay() else { return }
-        guard Self.currentSpaces() == before else {
-          self.watchForLostSwitch(candidate)
+        guard let self, self.held != nil else { return }
+        let now = Self.currentSpaces()
+        guard now == before, !iss_is_switch_pending() else {
+          self.watchForSilence()
           return
         }
-        DebugLog.log("switch for \(candidate.pid) was dropped")
-        iss_forget_pending_switches()
-        self.announcedSpaces = before
-        self.held = candidate
-        self.held?.attempts += 1
+        DebugLog.log("no Space change was announced")
+        self.announcedSpaces = now
         self.reconsider()
       }
     }
-    lostSwitchCheck = check
-    let patience = 0.25 * Double(1 << candidate.attempts)
-    DispatchQueue.main.asyncAfter(deadline: .now() + patience, execute: check)
+    silenceCheck = check
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: check)
   }
 
   private func hold(_ candidate: Candidate, _ reason: String) {

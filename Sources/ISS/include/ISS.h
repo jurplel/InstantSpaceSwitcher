@@ -13,6 +13,14 @@
 /** Maximum number of displays looked at. */
 #define ISS_MAX_DISPLAYS 16
 
+/** How far a switch has come. */
+typedef enum {
+    ISSSwitchNotStarted,
+    ISSSwitchOnItsWay,
+    ISSSwitchArrived,
+    ISSSwitchElsewhere, /**< On a space that is not on the way: someone else moved */
+} ISSSwitchProgress;
+
 /** @brief Initialize resources
  * @return true on success, false on failure
  */
