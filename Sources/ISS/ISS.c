@@ -77,6 +77,8 @@ static bool overlayDetectionEnabled = false;
 static bool swipeOverrideEnabled = false;
 static bool swipeTracking = false;
 static bool swipeFired = false;
+// Copy of the Began event we hid from the Dock; sent on if the swipe hits an edge
+static CGEventRef swipeBeganEvent = NULL;
 
 // On macOS 27.0 our swipes re-enter the tap with sourcePid == 0, exactly like a
 // real trackpad swipe, so they are counted out instead. Later releases (seen on
@@ -174,9 +176,38 @@ static ISSDirection iss_direction_from_gesture_value(double value) {
     return value > 0.0 ? ISSDirectionRight : ISSDirectionLeft;
 }
 
+// Stop overriding the current swipe and let the Dock handle the rest of it, so the
+// user gets the native edge bounce. The Dock never saw the Began we hid, so send it
+// first; CGEventTapPostEvent inserts after our tap, so it won't re-enter.
+static void hand_swipe_to_dock(CGEventTapProxy proxy) {
+    swipeTracking = false;
+    swipeFired = false;
+    // The user may still turn around and switch natively
+    movedByOthers = true;
+    if (!swipeBeganEvent) return;
+
+    CGEventTapPostEvent(proxy, swipeBeganEvent);
+    CFRelease(swipeBeganEvent);
+    swipeBeganEvent = NULL;
+
+    // The Dock ignores a DockControl event without a companion gesture event
+    CGEventRef companion = CGEventCreate(NULL);
+    if (companion) {
+        CGEventSetIntegerValueField(companion, kCGSEventTypeField, kCGSEventGesture);
+        CGEventTapPostEvent(proxy, companion);
+        CFRelease(companion);
+    }
+}
+
+// Returns false if there is no space that way and the Dock should have the swipe.
+// While one of our switches is under way the edge is only predicted, and a native
+// gesture would get in its way, so the swipe is dropped instead.
+static bool swipe_override_switch(ISSDirection dir) {
+    return iss_switch(dir) || iss_is_switch_pending();
+}
+
 static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
                                    CGEventRef event, void *refcon) {
-    (void)proxy;
     (void)refcon;
 
     // Re-enable if the system disabled our tap for being too slow
@@ -251,6 +282,8 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
             if (iss_is_expose_active()) return event;
             swipeTracking = true;
             swipeFired = false;
+            if (swipeBeganEvent) CFRelease(swipeBeganEvent);
+            swipeBeganEvent = CGEventCreateCopy(event);
             return NULL;
 
         case kCGSGesturePhaseChanged: {
@@ -261,7 +294,10 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
                 if (progress != 0.0) {
                     ISSDirection dir = iss_direction_from_gesture_value(progress);
                     swipeFired = true;
-                    iss_switch(dir);
+                    if (!swipe_override_switch(dir)) {
+                        hand_swipe_to_dock(proxy);
+                        return event;
+                    }
                 }
             }
             return NULL;
@@ -275,7 +311,10 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
                 if (velocity != 0.0) {
                     ISSDirection dir = iss_direction_from_gesture_value(velocity);
                     swipeFired = true;
-                    iss_switch(dir);
+                    if (!swipe_override_switch(dir)) {
+                        hand_swipe_to_dock(proxy);
+                        return event;
+                    }
                 }
             }
             swipeTracking = false;
@@ -292,6 +331,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
         }
 
         case kCGSGesturePhaseCancelled:
+            if (!swipeTracking) return event;
             swipeTracking = false;
             swipeFired = false;
             return NULL;

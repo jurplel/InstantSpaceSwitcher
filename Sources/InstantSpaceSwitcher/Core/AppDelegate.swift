@@ -340,6 +340,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private func performSpaceSwitch(_ direction: ISSDirection) {
     if !iss_switch(direction) {
       NSSound.beep()
+      var info = ISSSpaceInfo()
+      if iss_get_space_info(&info), !iss_can_move(info, direction) {
+        OSDWindow.shared.show(
+          message: direction == ISSDirectionLeft ? "⇤ 1" : "\(info.spaceCount) ⇥")
+      }
       return
     }
     refreshSpaceInfo()
