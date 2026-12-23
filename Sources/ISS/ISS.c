@@ -1193,6 +1193,21 @@ unsigned long iss_user_switch_count(void) {
     return userSwitchCount;
 }
 
+// What the user asked for while an overlay was closing.
+static struct {
+    bool active;
+    char displayID[128];
+    bool hasTarget;
+    unsigned int target;
+    int steps; // relative to the target, or else to where the overlay leaves us
+    bool fromSwipe;
+} deferredSwitch;
+
+// Swipes were seen 0.3 to 0.45 s apart when nothing seemed to happen, so the
+// second is often made just after the first has taken effect.
+static const double kRepeatedSwipeWindow = 0.4;
+static double deferredSwipeDoneAt = 0.0;
+
 bool iss_switch(ISSDirection direction) {
     userSwitchCount++;
     ISSSpaceInfo info;
@@ -1200,6 +1215,15 @@ bool iss_switch(ISSDirection direction) {
         return iss_perform_switch_gesture(NULL, direction, gestureSpeed);
     }
     const int step = direction == ISSDirectionLeft ? -1 : 1;
+    // Nothing moves until the overlay is gone, so people swipe again. Those swipes
+    // mean one switch: only the last counts. Shortcuts still add up.
+    if (swipeTracking) {
+        const bool repeated = deferredSwitch.steps * step > 0
+            && iss_monotonic_seconds() - deferredSwipeDoneAt < kRepeatedSwipeWindow;
+        if (repeated) return true;
+        deferredSwitch.steps = 0;
+    }
+    deferredSwitch.fromSwipe = swipeTracking;
     if (switch_after_overlay_closes(info.displayID, NULL, step)) return true;
     if (iss_should_block_switch(&info, direction)) return false;
 
@@ -1249,15 +1273,6 @@ typedef struct {
 } ExpectedSwitch;
 static ExpectedSwitch expectedSwitches[ISS_MAX_DISPLAYS];
 static const int kMaxSwitchAttempts = 3;
-
-// What the user asked for while an overlay was closing.
-static struct {
-    bool active;
-    char displayID[128];
-    bool hasTarget;
-    unsigned int target;
-    int steps; // relative to the target, or else to where the overlay leaves us
-} deferredSwitch;
 
 // Testable helper: how far a switch has come, by the indices of its spaces.
 ISSSwitchProgress iss_switch_progress(unsigned int from, unsigned int goal, unsigned int current) {
@@ -1386,6 +1401,7 @@ static void perform_deferred_switch(void *context) {
     (void)context;
     if (!deferredSwitch.active) return;
     deferredSwitch.active = false;
+    if (deferredSwitch.fromSwipe) deferredSwipeDoneAt = iss_monotonic_seconds();
     // Whatever was activated by the closing itself is not to be followed.
     userSwitchCount++;
     iss_forget_pending_switches();
