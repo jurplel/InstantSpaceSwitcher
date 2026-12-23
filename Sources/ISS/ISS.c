@@ -1153,6 +1153,15 @@ unsigned long iss_user_switch_count(void) {
     return userSwitchCount;
 }
 
+// What the user asked for while an overlay was closing.
+static struct {
+    bool active;
+    char displayID[128];
+    bool hasTarget;
+    unsigned int target;
+    int steps; // relative to the target, or else to where the overlay leaves us
+} deferredSwitch;
+
 bool iss_switch(ISSDirection direction) {
     userSwitchCount++;
     ISSSpaceInfo info;
@@ -1160,6 +1169,9 @@ bool iss_switch(ISSDirection direction) {
         return iss_perform_switch_gesture(NULL, direction, gestureSpeed);
     }
     const int step = direction == ISSDirectionLeft ? -1 : 1;
+    // Nothing moves until the overlay is gone, so people swipe again. Those swipes
+    // mean one switch: only the last counts. Shortcuts still add up.
+    if (swipeTracking) deferredSwitch.steps = 0;
     if (switch_after_overlay_closes(info.displayID, NULL, step)) return true;
     if (iss_should_block_switch(&info, direction)) return false;
 
@@ -1209,15 +1221,6 @@ typedef struct {
 } ExpectedSwitch;
 static ExpectedSwitch expectedSwitches[ISS_MAX_DISPLAYS];
 static const int kMaxSwitchAttempts = 3;
-
-// What the user asked for while an overlay was closing.
-static struct {
-    bool active;
-    char displayID[128];
-    bool hasTarget;
-    unsigned int target;
-    int steps; // relative to the target, or else to where the overlay leaves us
-} deferredSwitch;
 
 // Testable helper: how far a switch has come, by the indices of its spaces.
 ISSSwitchProgress iss_switch_progress(unsigned int from, unsigned int goal, unsigned int current) {
